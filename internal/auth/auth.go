@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/observability"
 )
 
@@ -32,14 +33,14 @@ const (
 )
 
 var (
-	ErrInvalidKey              = errors.New("invalid API key")
-	ErrKeyNotFound             = errors.New("API key not found")
-	ErrInvalidRole             = errors.New("invalid role")
-	ErrInvalidKeyName          = errors.New("invalid API key name")
-	ErrInvalidExpiry           = errors.New("API key expiry must be in the future")
-	ErrKeyStorageUnavailable   = errors.New("API key storage unavailable")
+	ErrInvalidKey            = errors.New("invalid API key")
+	ErrKeyNotFound           = errors.New("API key not found")
+	ErrInvalidRole           = errors.New("invalid role")
+	ErrInvalidKeyName        = errors.New("invalid API key name")
+	ErrInvalidExpiry         = errors.New("API key expiry must be in the future")
+	ErrKeyStorageUnavailable = errors.New("API key storage unavailable")
 	ErrLastAdmin             = errors.New("cannot remove the last active administrator")
-	ErrRotationUnavailable    = errors.New("API key rotation unavailable")
+	ErrRotationUnavailable   = errors.New("API key rotation unavailable")
 )
 
 const apiKeyPrefix = "atlas_"
@@ -233,12 +234,6 @@ type RequestLimiter interface {
 	AllowAPIKey(id int64, w http.ResponseWriter) bool
 }
 
-// AuthenticationAuditor records bounded authentication outcomes. identity is used
-// only by its in-memory sampling gate and must never be persisted.
-type AuthenticationAuditor interface {
-	RecordAuthentication(ctx context.Context, outcome, reason, requestID string, actorKeyID *int64, identity string) error
-}
-
 func Middleware(store KeyStore, next http.Handler) http.Handler {
 	return MiddlewareWithLimiterAndAuditor(store, next, nil, nil)
 }
@@ -278,10 +273,7 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 				return true
 			}
 			requestID, _ := observability.RequestIDFromContext(r.Context())
-			identity := "source:" + r.RemoteAddr
-			if actorKeyID != nil {
-				identity = fmt.Sprintf("key:%d", *actorKeyID)
-			}
+			identity := authenticationIdentity(r.RemoteAddr, actorKeyID)
 			if err := auditor.RecordAuthentication(r.Context(), outcome, reason, requestID, actorKeyID, identity); err != nil {
 				writeError(w, http.StatusServiceUnavailable, "authentication_unavailable", "authentication is temporarily unavailable")
 				return false
@@ -289,7 +281,7 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 			return true
 		}
 		unauthorized := func(code, message, reason string) {
-			if !recordAuth("failure", reason, nil) {
+			if !recordAuth(audit.OutcomeFailure, reason, nil) {
 				return
 			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
@@ -298,24 +290,24 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 
 		header := r.Header.Get("Authorization")
 		if header == "" {
-			unauthorized("authentication_required", "a bearer API key is required", "missing_authorization")
+			unauthorized("authentication_required", "a bearer API key is required", authenticationReasonMissingAuthorization)
 			return
 		}
 		token, ok := bearerToken(header)
 		if !ok {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_authorization")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidAuthorization)
 			return
 		}
 		publicID, secret, ok := parseToken(token)
 		if !ok {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_credential")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidCredential)
 			return
 		}
 		defer clear(secret)
 		hash := sha256.Sum256(secret)
 		credential, err := store.LookupKey(r.Context(), publicID)
 		if errors.Is(err, ErrInvalidKey) {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_credential")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidCredential)
 			return
 		}
 		if err != nil {
@@ -323,28 +315,28 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 			return
 		}
 		if len(credential.Hash) != len(hash) || subtle.ConstantTimeCompare(credential.Hash, hash[:]) != 1 {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_credential")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidCredential)
 			return
 		}
 		if credential.ExpiresAt != nil && !now().UTC().Before(credential.ExpiresAt.UTC()) {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_credential")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidCredential)
 			return
 		}
 		if limiter != nil && !limiter.AllowAPIKey(credential.ID, w) {
 			return
 		}
 		if err := store.TouchKey(r.Context(), credential.ID); errors.Is(err, ErrInvalidKey) {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_credential")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidCredential)
 			return
 		} else if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "authentication_unavailable", "authentication is temporarily unavailable")
 			return
 		}
 		if credential.ExpiresAt != nil && !now().UTC().Before(credential.ExpiresAt.UTC()) {
-			unauthorized("invalid_api_key", "the bearer API key is invalid", "invalid_credential")
+			unauthorized("invalid_api_key", "the bearer API key is invalid", authenticationReasonInvalidCredential)
 			return
 		}
-		if !recordAuth("success", "", &credential.ID) {
+		if !recordAuth(audit.OutcomeSuccess, "", &credential.ID) {
 			return
 		}
 		if !hasPermission(credential.Permissions, required) {

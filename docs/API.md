@@ -121,12 +121,21 @@ A successful response has an `events` array:
       "resource_type": "record",
       "resource_id": 42,
       "details": {}
+    },
+    {
+      "id": 121,
+      "occurred_at": "2026-01-01T11:59:58Z",
+      "action": "authentication.attempt",
+      "resource_type": "authentication",
+      "details": {"reason": "invalid_credential"},
+      "request_id": "0123456789abcdef0123456789abcdef",
+      "outcome": "failure"
     }
   ]
 }
 ```
 
-An empty page is returned as `{"events":[]}`. Events record successful record creation and API-key creation, role changes, and revocation. They omit API keys, hashes, record names, and emails. Reads and failed authentication attempts are not currently recorded.
+An empty page is returned as `{"events":[]}`. Events record successful record creation and API-key creation, rotation, role changes, and revocation. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, and source addresses. Individual record reads are not recorded.
 
 ## Rate limits and overload
 

@@ -44,8 +44,17 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM atlas_schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migration versions: %v", err)
 	}
-	if count != 8 {
-		t.Fatalf("applied migration count = %d, want 8", count)
+	if count != len(migrations) {
+		t.Fatalf("applied migration count = %d, want %d", count, len(migrations))
+	}
+	var hasRequestID, hasOutcome bool
+	if err := pool.QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'atlas_audit_events' AND column_name = 'request_id'),
+			EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'atlas_audit_events' AND column_name = 'outcome')`).Scan(&hasRequestID, &hasOutcome); err != nil {
+		t.Fatalf("inspect audit metadata columns: %v", err)
+	}
+	if !hasRequestID || !hasOutcome {
+		t.Fatalf("audit metadata columns present = request_id:%t outcome:%t, want both true", hasRequestID, hasOutcome)
 	}
 }
 

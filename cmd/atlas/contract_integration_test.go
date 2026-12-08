@@ -88,7 +88,7 @@ func TestAPIRouteContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create contract reader: %v", err)
 	}
-	handler := routes(keyStore, recordStore, pool, newJSONLogger(io.Discard))
+	handler := routes(keyStore, recordStore, pool, newJSONLogger(io.Discard), nil, nil)
 	seenRequestIDs := make(map[string]bool)
 	request := func(method, path, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
