@@ -66,6 +66,16 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if !hasPaginationIndex {
 		t.Fatal("records pagination index is missing")
 	}
+	var hasUpdatedAt bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'atlas_records' AND column_name = 'updated_at'
+	)`).Scan(&hasUpdatedAt); err != nil {
+		t.Fatalf("inspect records updated_at column: %v", err)
+	}
+	if !hasUpdatedAt {
+		t.Fatal("records updated_at column is missing")
+	}
 	var hasWebhookEndpoints, hasWebhookDeliveries bool
 	if err := pool.QueryRow(ctx, `SELECT
 		EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'atlas_webhook_endpoints'),

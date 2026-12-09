@@ -41,6 +41,13 @@ func TestStoreHonorsCanceledContext(t *testing.T) {
 	if _, err := store.List(ctx, ListOptions{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("List() error = %v, want context.Canceled", err)
 	}
+	name := "Ada"
+	if _, err := store.Update(ctx, 1, UpdateInput{Name: &name}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Update() error = %v, want context.Canceled", err)
+	}
+	if _, err := store.Delete(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Delete() error = %v, want context.Canceled", err)
+	}
 }
 
 func TestEmailValidation(t *testing.T) {
@@ -93,6 +100,144 @@ func TestHandlerCreateDuplicateAndGet(t *testing.T) {
 	}
 }
 
+func TestValidateUpdate(t *testing.T) {
+	if _, err := ValidateUpdate(UpdateInput{}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("empty update error = %v, want ErrInvalidRecord", err)
+	}
+	blank := "  "
+	if _, err := ValidateUpdate(UpdateInput{Name: &blank}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("blank name error = %v, want ErrInvalidRecord", err)
+	}
+	badEmail := "not-an-email"
+	if _, err := ValidateUpdate(UpdateInput{Email: &badEmail}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("bad email error = %v, want ErrInvalidRecord", err)
+	}
+	name := "  Ada Byron  "
+	email := "  ada.byron@example.com  "
+	got, err := ValidateUpdate(UpdateInput{Name: &name, Email: &email})
+	if err != nil {
+		t.Fatalf("ValidateUpdate() error = %v", err)
+	}
+	if got.Name == nil || *got.Name != "Ada Byron" || got.Email == nil || *got.Email != "ada.byron@example.com" {
+		t.Fatalf("ValidateUpdate() = %+v, want trimmed fields", got)
+	}
+}
+
+func TestStoreUpdateAndDelete(t *testing.T) {
+	store := NewStore()
+	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time {
+		current := clock
+		clock = clock.Add(time.Minute)
+		return current
+	}
+	ctx := context.Background()
+	ada, err := store.Create(ctx, "Ada Lovelace", "ada@example.com")
+	if err != nil {
+		t.Fatalf("Create(ada) error = %v", err)
+	}
+	grace, err := store.Create(ctx, "Grace Hopper", "grace@example.com")
+	if err != nil {
+		t.Fatalf("Create(grace) error = %v", err)
+	}
+
+	name := "Ada Byron"
+	updated, err := store.Update(ctx, ada.ID, UpdateInput{Name: &name})
+	if err != nil {
+		t.Fatalf("Update(name) error = %v", err)
+	}
+	if updated.Name != name || updated.Email != ada.Email || !updated.UpdatedAt.After(ada.UpdatedAt) {
+		t.Fatalf("updated record = %+v, want new name, unchanged email, and later updated_at", updated)
+	}
+
+	duplicate := grace.Email
+	if _, err := store.Update(ctx, ada.ID, UpdateInput{Email: &duplicate}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate email error = %v, want ErrDuplicate", err)
+	}
+
+	email := "ada.byron@example.com"
+	updated, err = store.Update(ctx, ada.ID, UpdateInput{Email: &email})
+	if err != nil || updated.Email != email || updated.Name != name {
+		t.Fatalf("Update(email) = %+v, error = %v, want new email and preserved name", updated, err)
+	}
+	if _, err := store.Update(ctx, 999, UpdateInput{Name: &name}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing update error = %v, want ErrNotFound", err)
+	}
+
+	deleted, err := store.Delete(ctx, ada.ID)
+	if err != nil || deleted.ID != ada.ID || deleted.Email != email {
+		t.Fatalf("Delete() = %+v, error = %v, want deleted record", deleted, err)
+	}
+	if _, err := store.Get(ctx, ada.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get() after delete error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Delete(ctx, ada.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second Delete() error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.Create(ctx, "Ada Again", email); err != nil {
+		t.Fatalf("Create() with deleted email error = %v, want success", err)
+	}
+}
+
+func TestHandlerUpdateAndDelete(t *testing.T) {
+	handler := NewHandler(NewStore())
+	if res := performRequest(handler, http.MethodPost, "/records", `{"name":"Ada","email":"ada@example.com"}`); res.Code != http.StatusCreated {
+		t.Fatalf("first create status = %d, want %d", res.Code, http.StatusCreated)
+	}
+	if res := performRequest(handler, http.MethodPost, "/records", `{"name":"Grace","email":"grace@example.com"}`); res.Code != http.StatusCreated {
+		t.Fatalf("second create status = %d, want %d", res.Code, http.StatusCreated)
+	}
+
+	patch := performRequest(handler, http.MethodPatch, "/records/1", `{"name":"Ada Byron"}`)
+	if patch.Code != http.StatusOK || !strings.Contains(patch.Body.String(), "Ada Byron") || !strings.Contains(patch.Body.String(), "updated_at") {
+		t.Fatalf("PATCH response = %d %q", patch.Code, patch.Body.String())
+	}
+	duplicate := performRequest(handler, http.MethodPatch, "/records/1", `{"email":"grace@example.com"}`)
+	if duplicate.Code != http.StatusConflict || !strings.Contains(duplicate.Body.String(), "duplicate_record") {
+		t.Fatalf("duplicate PATCH response = %d %q", duplicate.Code, duplicate.Body.String())
+	}
+
+	for _, test := range []struct {
+		body   string
+		status int
+		code   string
+	}{
+		{`{}`, http.StatusBadRequest, "invalid_record"},
+		{`{"name":" "}`, http.StatusBadRequest, "invalid_record"},
+		{`{"email":"bad"}`, http.StatusBadRequest, "invalid_record"},
+		{`{"extra":1}`, http.StatusBadRequest, "invalid_json"},
+		{`{`, http.StatusBadRequest, "invalid_json"},
+		{`{"name":"Ada"} trailing`, http.StatusBadRequest, "invalid_json"},
+	} {
+		res := performRequest(handler, http.MethodPatch, "/records/1", test.body)
+		if res.Code != test.status || !strings.Contains(res.Body.String(), test.code) {
+			t.Errorf("PATCH body %q = %d %q, want %d %s", test.body, res.Code, res.Body.String(), test.status, test.code)
+		}
+	}
+
+	oversized := performRequest(handler, http.MethodPatch, "/records/1", `{"name":"`+strings.Repeat("a", maxRequestBody)+`"}`)
+	if oversized.Code != http.StatusRequestEntityTooLarge || !strings.Contains(oversized.Body.String(), "request_too_large") {
+		t.Fatalf("oversized PATCH response = %d %q, want 413 request_too_large", oversized.Code, oversized.Body.String())
+	}
+	if res := performRequest(handler, http.MethodPatch, "/records/999", `{"name":"Nobody"}`); res.Code != http.StatusNotFound {
+		t.Fatalf("missing PATCH status = %d, want %d", res.Code, http.StatusNotFound)
+	}
+
+	deleteRes := performRequest(handler, http.MethodDelete, "/records/1", "")
+	if deleteRes.Code != http.StatusNoContent || deleteRes.Body.Len() != 0 {
+		t.Fatalf("DELETE response = %d %q, want empty 204", deleteRes.Code, deleteRes.Body.String())
+	}
+	if res := performRequest(handler, http.MethodGet, "/records/1", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("GET after DELETE status = %d, want %d", res.Code, http.StatusNotFound)
+	}
+	if res := performRequest(handler, http.MethodDelete, "/records/1", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("second DELETE status = %d, want %d", res.Code, http.StatusNotFound)
+	}
+	if res := performRequest(handler, http.MethodDelete, "/records/999", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("missing DELETE status = %d, want %d", res.Code, http.StatusNotFound)
+	}
+}
+
 type failedRepository struct {
 	err error
 }
@@ -109,6 +254,14 @@ func (f failedRepository) List(context.Context, ListOptions) (ListResult, error)
 	return ListResult{}, f.err
 }
 
+func (f failedRepository) Update(context.Context, int64, UpdateInput) (Record, error) {
+	return Record{}, f.err
+}
+
+func (f failedRepository) Delete(context.Context, int64) (Record, error) {
+	return Record{}, f.err
+}
+
 func TestHandlerReturnsServiceUnavailableForStorageErrors(t *testing.T) {
 	handler := NewHandler(failedRepository{err: ErrUnavailable})
 	create := performRequest(handler, http.MethodPost, "/records", `{"name":"Ada","email":"ada@example.com"}`)
@@ -118,6 +271,14 @@ func TestHandlerReturnsServiceUnavailableForStorageErrors(t *testing.T) {
 	get := performRequest(handler, http.MethodGet, "/records/1", "")
 	if get.Code != http.StatusServiceUnavailable || !strings.Contains(get.Body.String(), "storage_unavailable") {
 		t.Fatalf("get response = %d %q, want 503 storage_unavailable", get.Code, get.Body.String())
+	}
+	patch := performRequest(handler, http.MethodPatch, "/records/1", `{"name":"Ada Byron"}`)
+	if patch.Code != http.StatusServiceUnavailable || !strings.Contains(patch.Body.String(), "storage_unavailable") {
+		t.Fatalf("patch response = %d %q, want 503 storage_unavailable", patch.Code, patch.Body.String())
+	}
+	delete := performRequest(handler, http.MethodDelete, "/records/1", "")
+	if delete.Code != http.StatusServiceUnavailable || !strings.Contains(delete.Body.String(), "storage_unavailable") {
+		t.Fatalf("delete response = %d %q, want 503 storage_unavailable", delete.Code, delete.Body.String())
 	}
 }
 
@@ -156,13 +317,15 @@ func TestHandlerRejectsOversizedRequest(t *testing.T) {
 
 func TestGetRejectsMalformedRecordIDs(t *testing.T) {
 	handler := NewHandler(NewStore())
-	for _, id := range []string{"abc", "-1", "0", "1junk", "01", "1/extra", ""} {
-		res := performRequest(handler, http.MethodGet, "/records/"+id, "")
-		if res.Code != http.StatusBadRequest {
-			t.Errorf("ID %q status = %d, want %d", id, res.Code, http.StatusBadRequest)
-		}
-		if !strings.Contains(res.Body.String(), "invalid_record_id") {
-			t.Errorf("ID %q response = %q, want invalid_record_id", id, res.Body.String())
+	for _, method := range []string{http.MethodGet, http.MethodPatch, http.MethodDelete} {
+		for _, id := range []string{"abc", "-1", "0", "1junk", "01", "1/extra", ""} {
+			res := performRequest(handler, method, "/records/"+id, "")
+			if res.Code != http.StatusBadRequest {
+				t.Errorf("%s ID %q status = %d, want %d", method, id, res.Code, http.StatusBadRequest)
+			}
+			if !strings.Contains(res.Body.String(), "invalid_record_id") {
+				t.Errorf("%s ID %q response = %q, want invalid_record_id", method, id, res.Body.String())
+			}
 		}
 	}
 }
@@ -172,7 +335,8 @@ func TestUnsupportedMethodsReturnJSON405AndAllow(t *testing.T) {
 		method, path, allow string
 	}{
 		{http.MethodPut, "/records", "GET, POST"},
-		{http.MethodPatch, "/records/1", http.MethodGet},
+		{http.MethodDelete, "/records", "GET, POST"},
+		{http.MethodPut, "/records/1", "GET, PATCH, DELETE"},
 		{http.MethodPost, "/healthz", http.MethodGet},
 	} {
 		res := performRequest(NewHandler(NewStore()), test.method, test.path, "")

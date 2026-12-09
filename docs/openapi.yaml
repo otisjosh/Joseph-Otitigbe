@@ -128,6 +128,7 @@ paths:
                     name: Ada Lovelace
                     email: ada@example.com
                     created_at: '2026-01-01T12:00:00Z'
+                    updated_at: '2026-01-01T12:00:00Z'
                 next_cursor: eyJjcmVhdGVkX2F0IjoiMjAyNi0wMS0wMVQxMjowMDowMFoiLCJpZCI6NDJ9
         '400':
           description: Invalid query parameters (invalid_query, invalid_limit, invalid_cursor, invalid_order, invalid_timestamp, or invalid_time_range).
@@ -168,6 +169,7 @@ paths:
                 name: Ada Lovelace
                 email: ada@example.com
                 created_at: '2026-01-01T12:00:00Z'
+                updated_at: '2026-01-01T12:00:00Z'
         '400':
           description: Invalid JSON or invalid record fields (invalid_json or invalid_record).
           $ref: '#/components/responses/BadRequest'
@@ -224,6 +226,92 @@ paths:
                 name: Ada Lovelace
                 email: ada@example.com
                 created_at: '2026-01-01T12:00:00Z'
+                updated_at: '2026-01-01T12:00:00Z'
+        '400':
+          description: The ID is malformed, non-positive, or outside the supported int64 range.
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No record exists with that ID.
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    patch:
+      operationId: updateRecord
+      summary: Update a record
+      description: Requires the records:write permission. Omit a field to leave it unchanged; at least one field is required. Changing the email must keep it unique under case-insensitive comparison.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordUpdateInput'
+            example:
+              name: Ada Byron
+      responses:
+        '200':
+          description: Record updated.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+              example:
+                id: 42
+                name: Ada Byron
+                email: ada@example.com
+                created_at: '2026-01-01T12:00:00Z'
+                updated_at: '2026-01-02T12:00:00Z'
+        '400':
+          description: Invalid JSON or invalid update fields (invalid_json or invalid_record).
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No record exists with that ID.
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: The normalized email is already in use by another record.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: duplicate_record
+                  message: a record with this email already exists
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+    delete:
+      operationId: deleteRecord
+      summary: Delete a record
+      description: Requires the records:write permission. Returns 204 No Content. Deletion records an audit event and emits a record.deleted webhook event when an endpoint subscribes to it.
+      responses:
+        '204':
+          description: Record deleted.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
         '400':
           description: The ID is malformed, non-positive, or outside the supported int64 range.
           $ref: '#/components/responses/BadRequest'
@@ -626,7 +714,7 @@ paths:
                   - id: 7
                     name: Billing
                     url: https://example.com/hooks/billing
-                    event_types: [record.created]
+                    event_types: [record.created, record.updated, record.deleted]
                     active: true
                     created_at: '2026-01-01T12:00:00Z'
                     created_by_key_id: 3
@@ -666,7 +754,7 @@ paths:
             example:
               name: Billing
               url: https://example.com/hooks/billing
-              event_types: [record.created]
+              event_types: [record.created, record.updated, record.deleted]
       responses:
         '201':
           description: Webhook endpoint created. The signing secret is returned once.
@@ -686,7 +774,7 @@ paths:
                 id: 7
                 name: Billing
                 url: https://example.com/hooks/billing
-                event_types: [record.created]
+                event_types: [record.created, record.updated, record.deleted]
                 active: true
                 created_at: '2026-01-01T12:00:00Z'
                 created_by_key_id: 3
@@ -975,10 +1063,23 @@ components:
           type: string
           format: email
           maxLength: 254
+    RecordUpdateInput:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: Leading and trailing whitespace is trimmed.
+        email:
+          type: string
+          format: email
+          maxLength: 254
     Record:
       type: object
       additionalProperties: false
-      required: [id, name, email, created_at]
+      required: [id, name, email, created_at, updated_at]
       properties:
         id:
           type: integer
@@ -990,6 +1091,9 @@ components:
           type: string
           format: email
         created_at:
+          type: string
+          format: date-time
+        updated_at:
           type: string
           format: date-time
     RecordPage:
@@ -1129,7 +1233,7 @@ components:
           format: int64
         action:
           type: string
-          description: Currently record.created, api_key.created, api_key.rotated, api_key.role_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.deleted, or authentication.attempt.
+          description: Currently record.created, record.updated, record.deleted, api_key.created, api_key.rotated, api_key.role_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.deleted, or authentication.attempt.
         resource_type:
           type: string
           enum: [record, api_key, authentication, webhook_endpoint]
@@ -1160,7 +1264,7 @@ components:
             $ref: '#/components/schemas/AuditEvent'
     WebhookEventType:
       type: string
-      enum: [record.created]
+      enum: [record.created, record.updated, record.deleted]
     WebhookEndpointInput:
       type: object
       additionalProperties: false

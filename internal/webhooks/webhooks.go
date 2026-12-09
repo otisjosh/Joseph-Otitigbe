@@ -18,6 +18,8 @@ import (
 
 const (
 	EventRecordCreated = "record.created"
+	EventRecordUpdated = "record.updated"
+	EventRecordDeleted = "record.deleted"
 
 	DefaultDeliveryLimit = 50
 	MaxDeliveryLimit     = 200
@@ -42,6 +44,8 @@ var (
 
 var supportedEventTypes = map[string]struct{}{
 	EventRecordCreated: {},
+	EventRecordUpdated: {},
+	EventRecordDeleted: {},
 }
 
 type Endpoint struct {
@@ -87,11 +91,12 @@ type Event struct {
 	Data      any       `json:"data"`
 }
 
-type RecordCreatedData struct {
+type RecordEventData struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
 	Email     string    `json:"email"`
 	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type Store interface {
@@ -113,7 +118,7 @@ func IsSupportedEventType(eventType string) bool {
 }
 
 func SupportedEventTypes() []string {
-	return []string{EventRecordCreated}
+	return []string{EventRecordCreated, EventRecordUpdated, EventRecordDeleted}
 }
 
 func ValidateEndpointInput(name, rawURL string, eventTypes []string) (string, *url.URL, []string, error) {
@@ -191,20 +196,24 @@ func RetryDelay(attempt int) time.Duration {
 	return delay
 }
 
-func NewRecordCreatedEvent(recordID int64, name, email string, createdAt time.Time) (Event, []byte, error) {
+func NewRecordEvent(eventType string, recordID int64, name, email string, createdAt, updatedAt time.Time) (Event, []byte, error) {
+	if !IsSupportedEventType(eventType) {
+		return Event{}, nil, ErrInvalidEventType
+	}
 	eventID, err := NewEventID()
 	if err != nil {
 		return Event{}, nil, err
 	}
 	event := Event{
 		ID:        eventID,
-		Type:      EventRecordCreated,
+		Type:      eventType,
 		CreatedAt: time.Now().UTC(),
-		Data: RecordCreatedData{
+		Data: RecordEventData{
 			ID:        recordID,
 			Name:      name,
 			Email:     email,
 			CreatedAt: createdAt.UTC(),
+			UpdatedAt: updatedAt.UTC(),
 		},
 	}
 	payload, err := json.Marshal(event)
@@ -212,4 +221,16 @@ func NewRecordCreatedEvent(recordID int64, name, email string, createdAt time.Ti
 		return Event{}, nil, err
 	}
 	return event, payload, nil
+}
+
+func NewRecordCreatedEvent(recordID int64, name, email string, createdAt time.Time) (Event, []byte, error) {
+	return NewRecordEvent(EventRecordCreated, recordID, name, email, createdAt, createdAt)
+}
+
+func NewRecordUpdatedEvent(recordID int64, name, email string, createdAt, updatedAt time.Time) (Event, []byte, error) {
+	return NewRecordEvent(EventRecordUpdated, recordID, name, email, createdAt, updatedAt)
+}
+
+func NewRecordDeletedEvent(recordID int64, name, email string, createdAt, updatedAt time.Time) (Event, []byte, error) {
+	return NewRecordEvent(EventRecordDeleted, recordID, name, email, createdAt, updatedAt)
 }

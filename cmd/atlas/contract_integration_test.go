@@ -185,7 +185,7 @@ func TestAPIRouteContract(t *testing.T) {
 	}
 	assertError(request(http.MethodPost, "/api-keys", writerToken, `{"name":"denied","role":"reader"}`), http.StatusForbidden, "permission_denied")
 
-	webhookResponse := request(http.MethodPost, "/webhooks", adminToken, `{"name":"contract-webhook","url":"https://8.8.8.8/hooks","event_types":["record.created"]}`)
+	webhookResponse := request(http.MethodPost, "/webhooks", adminToken, `{"name":"contract-webhook","url":"https://8.8.8.8/hooks","event_types":["record.created","record.updated","record.deleted"]}`)
 	if webhookResponse.Code != http.StatusCreated || webhookResponse.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("POST /webhooks = %d Cache-Control=%q, want 201 no-store", webhookResponse.Code, webhookResponse.Header().Get("Cache-Control"))
 	}
@@ -220,11 +220,33 @@ func TestAPIRouteContract(t *testing.T) {
 		t.Fatalf("second POST /records response invalid: err=%v", err)
 	}
 	assertError(request(http.MethodPost, "/records", readerToken, recordBody), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/records/%d", created.ID), readerToken, `{"name":"Denied"}`), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodDelete, fmt.Sprintf("/records/%d", created.ID), readerToken, ""), http.StatusForbidden, "permission_denied")
 	assertError(request(http.MethodPost, "/records", writerToken, "{"), http.StatusBadRequest, "invalid_json")
 	assertError(request(http.MethodPost, "/records", writerToken, `{"name":"No Email","email":"bad"}`), http.StatusBadRequest, "invalid_record")
 	assertError(request(http.MethodPost, "/records", writerToken, recordBody), http.StatusConflict, "duplicate_record")
 	assertError(request(http.MethodGet, "/records/not-an-id", readerToken, ""), http.StatusBadRequest, "invalid_record_id")
 	assertError(request(http.MethodGet, "/records/999999999", readerToken, ""), http.StatusNotFound, "not_found")
+
+	patchedResponse := request(http.MethodPatch, fmt.Sprintf("/records/%d", second.ID), writerToken, `{"name":"Contract Record Two Updated"}`)
+	if patchedResponse.Code != http.StatusOK {
+		t.Fatalf("PATCH /records/{id} = %d, want 200", patchedResponse.Code)
+	}
+	var patched records.Record
+	if err := json.Unmarshal(patchedResponse.Body.Bytes(), &patched); err != nil || patched.ID != second.ID || patched.Name != "Contract Record Two Updated" || patched.UpdatedAt.IsZero() {
+		t.Fatalf("PATCH /records/{id} response invalid: err=%v record=%+v", err, patched)
+	}
+	assertError(request(http.MethodPatch, fmt.Sprintf("/records/%d", second.ID), writerToken, fmt.Sprintf(`{"email":%q}`, created.Email)), http.StatusConflict, "duplicate_record")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/records/%d", second.ID), writerToken, `{}`), http.StatusBadRequest, "invalid_record")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/records/%d", second.ID), writerToken, `{"email":"bad"}`), http.StatusBadRequest, "invalid_record")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/records/%d", second.ID), writerToken, `{"name":"X","extra":true}`), http.StatusBadRequest, "invalid_json")
+	assertError(request(http.MethodPatch, "/records/not-an-id", writerToken, `{"name":"X"}`), http.StatusBadRequest, "invalid_record_id")
+	assertError(request(http.MethodPatch, "/records/999999999", writerToken, `{"name":"X"}`), http.StatusNotFound, "not_found")
+	recordPathMethod := request(http.MethodPut, fmt.Sprintf("/records/%d", second.ID), writerToken, "")
+	assertError(recordPathMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if recordPathMethod.Header().Get("Allow") != "GET, PATCH, DELETE" {
+		t.Errorf("PUT /records/{id} Allow = %q, want GET, PATCH, DELETE", recordPathMethod.Header().Get("Allow"))
+	}
 	assertError(request(http.MethodGet, "/records", "", ""), http.StatusUnauthorized, "authentication_required")
 	listResponse := request(http.MethodGet, "/records?limit=1", readerToken, "")
 	if listResponse.Code != http.StatusOK {
@@ -247,6 +269,13 @@ func TestAPIRouteContract(t *testing.T) {
 	}
 	assertError(request(http.MethodGet, "/records?limit=0", readerToken, ""), http.StatusBadRequest, "invalid_limit")
 	assertError(request(http.MethodGet, "/records?cursor=bad", readerToken, ""), http.StatusBadRequest, "invalid_cursor")
+	deletedRecord := request(http.MethodDelete, fmt.Sprintf("/records/%d", created.ID), writerToken, "")
+	if deletedRecord.Code != http.StatusNoContent || deletedRecord.Body.Len() != 0 {
+		t.Fatalf("DELETE /records/{id} = %d %q, want empty 204", deletedRecord.Code, deletedRecord.Body.String())
+	}
+	assertError(request(http.MethodGet, fmt.Sprintf("/records/%d", created.ID), readerToken, ""), http.StatusNotFound, "not_found")
+	assertError(request(http.MethodDelete, fmt.Sprintf("/records/%d", created.ID), writerToken, ""), http.StatusNotFound, "not_found")
+	assertError(request(http.MethodDelete, "/records/999999999", writerToken, ""), http.StatusNotFound, "not_found")
 	recordMethod := request(http.MethodPut, "/records", writerToken, "")
 	assertError(recordMethod, http.StatusMethodNotAllowed, "method_not_allowed")
 	if recordMethod.Header().Get("Allow") != "GET, POST" {
@@ -285,7 +314,7 @@ func TestAPIRouteContract(t *testing.T) {
 	var deletedDeliveries struct {
 		Deliveries []webhooks.Delivery `json:"deliveries"`
 	}
-	if err := json.Unmarshal(deliveriesAfterDelete.Body.Bytes(), &deletedDeliveries); err != nil || len(deletedDeliveries.Deliveries) != 2 {
+	if err := json.Unmarshal(deliveriesAfterDelete.Body.Bytes(), &deletedDeliveries); err != nil || len(deletedDeliveries.Deliveries) != 4 {
 		t.Fatalf("GET /webhooks/{id}/deliveries after delete invalid: err=%v page=%+v", err, deletedDeliveries)
 	}
 	for _, delivery := range deletedDeliveries.Deliveries {
@@ -297,7 +326,7 @@ func TestAPIRouteContract(t *testing.T) {
 	assertError(request(http.MethodGet, "/webhooks/bad-id", adminToken, ""), http.StatusBadRequest, "invalid_webhook_id")
 	assertError(request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=0", webhookEndpoint.ID), adminToken, ""), http.StatusBadRequest, "invalid_limit")
 	assertError(request(http.MethodPost, "/webhooks", adminToken, `{"name":"blocked","url":"http://127.0.0.1/hooks","event_types":["record.created"]}`), http.StatusBadRequest, "invalid_webhook_url")
-	assertError(request(http.MethodPost, "/webhooks", adminToken, `{"name":"bad","url":"https://8.8.8.8/hooks","event_types":["record.deleted"]}`), http.StatusBadRequest, "invalid_event_type")
+	assertError(request(http.MethodPost, "/webhooks", adminToken, `{"name":"bad","url":"https://8.8.8.8/hooks","event_types":["record.archived"]}`), http.StatusBadRequest, "invalid_event_type")
 	assertError(request(http.MethodPost, "/webhooks", adminToken, "{"), http.StatusBadRequest, "invalid_json")
 	webhookMethod := request(http.MethodPut, "/webhooks", adminToken, "")
 	assertError(webhookMethod, http.StatusMethodNotAllowed, "method_not_allowed")

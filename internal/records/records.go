@@ -27,12 +27,20 @@ type Record struct {
 	Name      string    `json:"name"`
 	Email     string    `json:"email"`
 	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type UpdateInput struct {
+	Name  *string `json:"name"`
+	Email *string `json:"email"`
 }
 
 type Repository interface {
 	Create(ctx context.Context, name, email string) (Record, error)
 	Get(ctx context.Context, id int64) (Record, error)
 	List(ctx context.Context, options ListOptions) (ListResult, error)
+	Update(ctx context.Context, id int64, input UpdateInput) (Record, error)
+	Delete(ctx context.Context, id int64) (Record, error)
 }
 
 type Store struct {
@@ -89,6 +97,27 @@ func ValidateRecord(name, email string) (string, string, error) {
 	return name, email, nil
 }
 
+func ValidateUpdate(input UpdateInput) (UpdateInput, error) {
+	if input.Name == nil && input.Email == nil {
+		return UpdateInput{}, ErrInvalidRecord
+	}
+	if input.Name != nil {
+		name := strings.TrimSpace(*input.Name)
+		if name == "" {
+			return UpdateInput{}, ErrInvalidRecord
+		}
+		input.Name = &name
+	}
+	if input.Email != nil {
+		email := strings.TrimSpace(*input.Email)
+		if !validEmail(email) {
+			return UpdateInput{}, ErrInvalidRecord
+		}
+		input.Email = &email
+	}
+	return input, nil
+}
+
 func (s *Store) Create(ctx context.Context, name, email string) (Record, error) {
 	if err := ctx.Err(); err != nil {
 		return Record{}, err
@@ -107,7 +136,8 @@ func (s *Store) Create(ctx context.Context, name, email string) (Record, error) 
 	if _, exists := s.emails[key]; exists {
 		return Record{}, ErrDuplicate
 	}
-	record := Record{ID: s.nextID, Name: name, Email: email, CreatedAt: s.now().UTC()}
+	now := s.now().UTC()
+	record := Record{ID: s.nextID, Name: name, Email: email, CreatedAt: now, UpdatedAt: now}
 	s.nextID++
 	s.records[record.ID] = record
 	s.emails[key] = record.ID
@@ -124,6 +154,58 @@ func (s *Store) Get(ctx context.Context, id int64) (Record, error) {
 	if !ok {
 		return Record{}, ErrNotFound
 	}
+	return record, nil
+}
+
+func (s *Store) Update(ctx context.Context, id int64, input UpdateInput) (Record, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	input, err := ValidateUpdate(input)
+	if err != nil {
+		return Record{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	record, ok := s.records[id]
+	if !ok {
+		return Record{}, ErrNotFound
+	}
+	if input.Email != nil {
+		key := normalizeEmail(*input.Email)
+		if existing, exists := s.emails[key]; exists && existing != id {
+			return Record{}, ErrDuplicate
+		}
+		delete(s.emails, normalizeEmail(record.Email))
+		s.emails[key] = id
+		record.Email = *input.Email
+	}
+	if input.Name != nil {
+		record.Name = *input.Name
+	}
+	record.UpdatedAt = s.now().UTC()
+	s.records[id] = record
+	return record, nil
+}
+
+func (s *Store) Delete(ctx context.Context, id int64) (Record, error) {
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	record, ok := s.records[id]
+	if !ok {
+		return Record{}, ErrNotFound
+	}
+	delete(s.records, id)
+	delete(s.emails, normalizeEmail(record.Email))
 	return record, nil
 }
 
@@ -153,11 +235,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, "GET, POST")
 		}
 	case strings.HasPrefix(r.URL.Path, "/records/"):
-		if r.Method != http.MethodGet {
-			methodNotAllowed(w, http.MethodGet)
-			return
-		}
-		h.getRecord(w, r)
+		h.manageRecord(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	}
@@ -229,13 +307,33 @@ func (h *Handler) createRecord(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) getRecord(w http.ResponseWriter, r *http.Request) {
-	rawID := strings.TrimPrefix(r.URL.Path, "/records/")
-	id, err := strconv.ParseInt(rawID, 10, 64)
-	if err != nil || id < 1 || strconv.FormatInt(id, 10) != rawID {
+func (h *Handler) manageRecord(w http.ResponseWriter, r *http.Request) {
+	id, err := parseRecordID(strings.TrimPrefix(r.URL.Path, "/records/"))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_record_id", "record ID must be a positive integer")
 		return
 	}
+	switch r.Method {
+	case http.MethodGet:
+		h.getRecord(w, r, id)
+	case http.MethodPatch:
+		h.updateRecord(w, r, id)
+	case http.MethodDelete:
+		h.deleteRecord(w, r, id)
+	default:
+		methodNotAllowed(w, "GET, PATCH, DELETE")
+	}
+}
+
+func parseRecordID(raw string) (int64, error) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id < 1 || strconv.FormatInt(id, 10) != raw {
+		return 0, ErrInvalidRecord
+	}
+	return id, nil
+}
+
+func (h *Handler) getRecord(w http.ResponseWriter, r *http.Request, id int64) {
 	record, err := h.repository.Get(r.Context(), id)
 	switch {
 	case errors.Is(err, ErrNotFound):
@@ -246,5 +344,60 @@ func (h *Handler) getRecord(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "unable to retrieve record")
 	default:
 		writeJSON(w, http.StatusOK, record)
+	}
+}
+
+func (h *Handler) updateRecord(w http.ResponseWriter, r *http.Request, id int64) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var input UpdateInput
+	if err := decoder.Decode(&input); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a valid record update")
+		}
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain exactly one JSON object")
+		return
+	}
+	input, err := ValidateUpdate(input)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_record", err.Error())
+		return
+	}
+	record, err := h.repository.Update(r.Context(), id, input)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "record not found")
+	case errors.Is(err, ErrDuplicate):
+		writeError(w, http.StatusConflict, "duplicate_record", err.Error())
+	case errors.Is(err, ErrInvalidRecord):
+		writeError(w, http.StatusBadRequest, "invalid_record", err.Error())
+	case errors.Is(err, ErrUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "record storage is temporarily unavailable")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to update record")
+	default:
+		writeJSON(w, http.StatusOK, record)
+	}
+}
+
+func (h *Handler) deleteRecord(w http.ResponseWriter, r *http.Request, id int64) {
+	_, err := h.repository.Delete(r.Context(), id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "record not found")
+	case errors.Is(err, ErrUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "record storage is temporarily unavailable")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to delete record")
+	default:
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

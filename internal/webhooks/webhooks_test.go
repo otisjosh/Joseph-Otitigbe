@@ -39,13 +39,21 @@ func TestValidateEndpointInput(t *testing.T) {
 			wantName:   "Billing",
 			wantEvents: []string{EventRecordCreated},
 		},
+		{
+			name:       "all supported events",
+			rawName:    "Billing",
+			rawURL:     "https://example.com/hooks",
+			events:     []string{EventRecordCreated, EventRecordUpdated, EventRecordDeleted},
+			wantName:   "Billing",
+			wantEvents: []string{EventRecordCreated, EventRecordUpdated, EventRecordDeleted},
+		},
 		{name: "empty name", rawURL: "https://example.com", events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 		{name: "empty url", rawName: "Billing", events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 		{name: "bad scheme", rawName: "Billing", rawURL: "ftp://example.com", events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 		{name: "userinfo", rawName: "Billing", rawURL: "https://user:pass@example.com", events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 		{name: "fragment", rawName: "Billing", rawURL: "https://example.com/#fragment", events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 		{name: "no events", rawName: "Billing", rawURL: "https://example.com", wantErr: ErrInvalidEventType},
-		{name: "unsupported event", rawName: "Billing", rawURL: "https://example.com", events: []string{"record.deleted"}, wantErr: ErrInvalidEventType},
+		{name: "unsupported event", rawName: "Billing", rawURL: "https://example.com", events: []string{"record.archived"}, wantErr: ErrInvalidEventType},
 		{name: "long name", rawName: strings.Repeat("a", MaxNameLength+1), rawURL: "https://example.com", events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 		{name: "long url", rawName: "Billing", rawURL: "https://example.com/" + strings.Repeat("a", MaxURLLength), events: []string{EventRecordCreated}, wantErr: ErrInvalidEndpoint},
 	}
@@ -212,5 +220,55 @@ func TestNewRecordCreatedEvent(t *testing.T) {
 	}
 	if decoded.Data["created_at"] != createdAt.Format(time.RFC3339Nano) {
 		t.Fatalf("decoded created_at = %v, want %v", decoded.Data["created_at"], createdAt.Format(time.RFC3339Nano))
+	}
+	if decoded.Data["updated_at"] != createdAt.Format(time.RFC3339Nano) {
+		t.Fatalf("decoded updated_at = %v, want %v", decoded.Data["updated_at"], createdAt.Format(time.RFC3339Nano))
+	}
+}
+
+func TestNewRecordMutationEvents(t *testing.T) {
+	createdAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	updatedAt := createdAt.Add(time.Hour)
+	builders := map[string]func() (Event, []byte, error){
+		EventRecordUpdated: func() (Event, []byte, error) {
+			return NewRecordUpdatedEvent(42, "Ada Lovelace", "ada@example.com", createdAt, updatedAt)
+		},
+		EventRecordDeleted: func() (Event, []byte, error) {
+			return NewRecordDeletedEvent(42, "Ada Lovelace", "ada@example.com", createdAt, updatedAt)
+		},
+	}
+	for eventType, build := range builders {
+		event, payload, err := build()
+		if err != nil {
+			t.Fatalf("build %q event error = %v", eventType, err)
+		}
+		if event.Type != eventType || event.ID == "" {
+			t.Fatalf("event = %+v, want a %s event with an ID", event, eventType)
+		}
+		var decoded struct {
+			Type string         `json:"type"`
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(payload, &decoded); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		if decoded.Type != eventType || decoded.Data["updated_at"] != updatedAt.Format(time.RFC3339Nano) {
+			t.Fatalf("decoded payload = %+v, want %s with updated_at", decoded, eventType)
+		}
+	}
+	if _, _, err := NewRecordEvent("record.archived", 42, "Ada", "ada@example.com", createdAt, updatedAt); !errors.Is(err, ErrInvalidEventType) {
+		t.Fatalf("unsupported event error = %v, want ErrInvalidEventType", err)
+	}
+}
+
+func TestSupportedEventTypes(t *testing.T) {
+	eventTypes := SupportedEventTypes()
+	if len(eventTypes) != 3 {
+		t.Fatalf("SupportedEventTypes() = %v, want three event types", eventTypes)
+	}
+	for _, eventType := range eventTypes {
+		if !IsSupportedEventType(eventType) {
+			t.Fatalf("IsSupportedEventType(%q) = false, want true", eventType)
+		}
 	}
 }
