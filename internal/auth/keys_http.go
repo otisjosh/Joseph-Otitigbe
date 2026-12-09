@@ -228,9 +228,42 @@ func (h *KeyHandler) manageKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, metadata)
+	case len(parts) == 2 && parts[1] == "expiry" && r.Method == http.MethodPatch:
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		var input struct {
+			ExpiresAt json.RawMessage `json:"expires_at"`
+		}
+		if err := decoder.Decode(&input); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain expires_at")
+			return
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request must contain exactly one JSON object")
+			return
+		}
+		if len(input.ExpiresAt) == 0 {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain expires_at")
+			return
+		}
+		var expiresAt *time.Time
+		if err := json.Unmarshal(input.ExpiresAt, &expiresAt); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_json", "expires_at must be an RFC 3339 timestamp or null")
+			return
+		}
+		metadata, err := h.manager.UpdateExpiry(r.Context(), id, expiresAt, &actor)
+		if err != nil {
+			writeManagerError(w, err, "unable to update API key expiry")
+			return
+		}
+		writeJSON(w, http.StatusOK, metadata)
 	default:
 		if len(parts) == 2 && parts[1] == "rotate" {
 			methodNotAllowed(w, http.MethodPost)
+		} else if len(parts) == 2 && parts[1] == "expiry" {
+			methodNotAllowed(w, http.MethodPatch)
 		} else {
 			methodNotAllowed(w, "PATCH, DELETE")
 		}
@@ -251,6 +284,8 @@ func writeManagerError(w http.ResponseWriter, err error, fallback string) {
 		writeError(w, http.StatusConflict, "last_admin_required", "the last active administrator API key cannot be revoked or downgraded")
 	case errors.Is(err, ErrKeyNotFound):
 		writeError(w, http.StatusNotFound, "api_key_not_found", "API key not found")
+	case errors.Is(err, ErrKeyInactive):
+		writeError(w, http.StatusConflict, "api_key_inactive", "API key is revoked or expired")
 	case errors.Is(err, ErrKeyStorageUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "authentication_unavailable", "API key storage is temporarily unavailable")
 	default:

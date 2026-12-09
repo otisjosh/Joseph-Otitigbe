@@ -57,7 +57,9 @@ func (s *memoryKeyStore) CreateKey(_ context.Context, name string, role Role, pu
 
 func (s *memoryKeyStore) CreateKeyWithExpiry(ctx context.Context, name string, role Role, publicID string, hash []byte, expiresAt *time.Time, actor *int64) (KeyMetadata, error) {
 	metadata, err := s.CreateKey(ctx, name, role, publicID, hash, actor)
-	if err != nil { return KeyMetadata{}, err }
+	if err != nil {
+		return KeyMetadata{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value := expiresAt.UTC()
@@ -80,22 +82,35 @@ func (s *memoryKeyStore) RotateKey(_ context.Context, oldID int64, newPublicID s
 		return KeyMetadata{}, ErrKeyNotFound
 	}
 	role := old.Role
-	if requestedRole != nil { role = *requestedRole }
+	if requestedRole != nil {
+		role = *requestedRole
+	}
 	if old.Role == RoleAdmin && role != RoleAdmin {
 		admins := 0
 		for _, metadata := range s.metadata {
-			if metadata.Role == RoleAdmin && metadata.RevokedAt == nil { admins++ }
+			if metadata.Role == RoleAdmin && metadata.RevokedAt == nil {
+				admins++
+			}
 		}
-		if admins <= 1 { return KeyMetadata{}, ErrLastAdmin }
+		if admins <= 1 {
+			return KeyMetadata{}, ErrLastAdmin
+		}
 	}
 	expiresAt := old.ExpiresAt
-	if requestedExpiry != nil { value := requestedExpiry.UTC(); expiresAt = &value }
+	if requestedExpiry != nil {
+		value := requestedExpiry.UTC()
+		expiresAt = &value
+	}
 	now := time.Now().UTC()
 	replacement := KeyMetadata{ID: s.nextID, PublicID: newPublicID, Name: old.Name, Role: role, CreatedAt: now, CreatedByKeyID: actor, ExpiresAt: expiresAt}
 	s.nextID++
 	s.metadata[replacement.ID] = replacement
 	var permissions []Permission
-	for _, info := range s.roles { if info.Name == role { permissions = info.Permissions } }
+	for _, info := range s.roles {
+		if info.Name == role {
+			permissions = info.Permissions
+		}
+	}
 	s.credentials[newPublicID] = Credential{ID: replacement.ID, PublicID: newPublicID, Hash: append([]byte(nil), newHash...), Role: role, Permissions: permissions, ExpiresAt: expiresAt}
 	old.RevokedAt = &now
 	old.RevokedByKeyID = actor
@@ -215,6 +230,30 @@ func (s *memoryKeyStore) ChangeKeyRole(_ context.Context, id int64, role Role, a
 	return metadata, nil
 }
 
+func (s *memoryKeyStore) UpdateKeyExpiry(_ context.Context, id int64, expiresAt *time.Time, _ *int64) (KeyMetadata, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	metadata, ok := s.metadata[id]
+	if !ok {
+		return KeyMetadata{}, ErrKeyNotFound
+	}
+	now := time.Now().UTC()
+	if metadata.RevokedAt != nil || (metadata.ExpiresAt != nil && !metadata.ExpiresAt.After(now)) {
+		return KeyMetadata{}, ErrKeyInactive
+	}
+	if expiresAt != nil {
+		value := expiresAt.UTC()
+		metadata.ExpiresAt = &value
+	} else {
+		metadata.ExpiresAt = nil
+	}
+	s.metadata[id] = metadata
+	credential := s.credentials[metadata.PublicID]
+	credential.ExpiresAt = metadata.ExpiresAt
+	s.credentials[metadata.PublicID] = credential
+	return metadata, nil
+}
+
 func (s *memoryKeyStore) ListRoles(context.Context) ([]RoleInfo, error) {
 	return s.roles, nil
 }
@@ -278,10 +317,10 @@ func TestMiddlewareRequiresValidBearerAndEnforcesRole(t *testing.T) {
 		{"missing", http.MethodGet, "/records/1", "", http.StatusUnauthorized, "authentication_required"},
 		{"malformed scheme", http.MethodGet, "/records/1", "Basic abc", http.StatusUnauthorized, "invalid_api_key"},
 		{"malformed token", http.MethodGet, "/records/1", "Bearer atlas_bad", http.StatusUnauthorized, "invalid_api_key"},
-		{"wrong secret", http.MethodGet, "/records/1", "Bearer "+readerToken[:strings.LastIndex(readerToken, ".")+1]+"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", http.StatusUnauthorized, "invalid_api_key"},
-		{"reader denied write", http.MethodPost, "/records", "Bearer "+readerToken, http.StatusForbidden, "permission_denied"},
-		{"reader may read", http.MethodGet, "/records/1", "Bearer "+readerToken, http.StatusNoContent, ""},
-		{"writer may create", http.MethodPost, "/records", "Bearer "+writerToken, http.StatusNoContent, ""},
+		{"wrong secret", http.MethodGet, "/records/1", "Bearer " + readerToken[:strings.LastIndex(readerToken, ".")+1] + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", http.StatusUnauthorized, "invalid_api_key"},
+		{"reader denied write", http.MethodPost, "/records", "Bearer " + readerToken, http.StatusForbidden, "permission_denied"},
+		{"reader may read", http.MethodGet, "/records/1", "Bearer " + readerToken, http.StatusNoContent, ""},
+		{"writer may create", http.MethodPost, "/records", "Bearer " + writerToken, http.StatusNoContent, ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -389,14 +428,13 @@ func TestAdminHandlerProvisioningResponseNeverListsSecretsOrHashes(t *testing.T)
 	}
 }
 
-
 func TestMiddlewareEnforcesExpiryBoundaryAndNullExpiry(t *testing.T) {
 	now := time.Date(2032, 4, 5, 6, 7, 8, 0, time.UTC)
 	cases := []struct {
-		name string
-		expiry *time.Time
+		name    string
+		expiry  *time.Time
 		revoked bool
-		want int
+		want    int
 	}{
 		{name: "non-expiring existing key", want: http.StatusNoContent},
 		{name: "not expired", expiry: ptrTime(now.Add(time.Nanosecond)), want: http.StatusNoContent},
@@ -410,9 +448,13 @@ func TestMiddlewareEnforcesExpiryBoundaryAndNullExpiry(t *testing.T) {
 			store := newMemoryKeyStore()
 			manager := NewKeyManager(store)
 			metadata, token, err := manager.Create(context.Background(), "expiry-test", RoleReader, nil)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			publicID, _, ok := parseToken(token)
-			if !ok { t.Fatal("generated token did not parse") }
+			if !ok {
+				t.Fatal("generated token did not parse")
+			}
 			store.mu.Lock()
 			credential := store.credentials[publicID]
 			credential.ExpiresAt = tc.expiry
@@ -422,7 +464,9 @@ func TestMiddlewareEnforcesExpiryBoundaryAndNullExpiry(t *testing.T) {
 			store.metadata[metadata.ID] = meta
 			store.mu.Unlock()
 			if tc.revoked {
-				if _, err := manager.Revoke(context.Background(), metadata.ID, nil); err != nil { t.Fatal(err) }
+				if _, err := manager.Revoke(context.Background(), metadata.ID, nil); err != nil {
+					t.Fatal(err)
+				}
 			}
 			calls := 0
 			handler := middlewareWithClock(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -433,8 +477,12 @@ func TestMiddlewareEnforcesExpiryBoundaryAndNullExpiry(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+token)
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
-			if res.Code != tc.want { t.Fatalf("status=%d want=%d body=%s", res.Code, tc.want, res.Body) }
-			if (tc.want == http.StatusNoContent) != (calls == 1) { t.Fatalf("protected handler calls=%d", calls) }
+			if res.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", res.Code, tc.want, res.Body)
+			}
+			if (tc.want == http.StatusNoContent) != (calls == 1) {
+				t.Fatalf("protected handler calls=%d", calls)
+			}
 		})
 	}
 }
@@ -453,12 +501,13 @@ func TestKeyManagerRejectsNonFutureExpiryAndUsesUTC(t *testing.T) {
 	}
 	future := now.Add(time.Hour).In(time.FixedZone("offset", -7*60*60))
 	metadata, _, err := manager.CreateWithExpiry(context.Background(), "future-expiry", RoleReader, &future, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if metadata.ExpiresAt == nil || metadata.ExpiresAt.Location() != time.UTC || !metadata.ExpiresAt.Equal(future) {
 		t.Fatalf("expiry metadata not normalized to UTC: %+v", metadata.ExpiresAt)
 	}
 }
-
 
 func TestKeyManagerRotationPreservesRoleExpiryAndReturnsOneTimeReplacement(t *testing.T) {
 	store := newMemoryKeyStore()
@@ -466,36 +515,50 @@ func TestKeyManagerRotationPreservesRoleExpiryAndReturnsOneTimeReplacement(t *te
 	ctx := context.Background()
 	expiry := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
 	old, oldToken, err := manager.CreateWithExpiry(ctx, "rotate me", RoleWriter, &expiry, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	replacement, newToken, err := manager.Rotate(ctx, old.ID, nil, nil, nil)
-	if err != nil { t.Fatalf("Rotate() error = %v", err) }
+	if err != nil {
+		t.Fatalf("Rotate() error = %v", err)
+	}
 	if replacement.Role != RoleWriter || replacement.ExpiresAt == nil || !replacement.ExpiresAt.Equal(expiry) {
 		t.Fatalf("replacement did not preserve role/expiry: %+v", replacement)
 	}
-	if newToken == "" || newToken == oldToken { t.Fatal("rotation did not produce a fresh one-time key") }
+	if newToken == "" || newToken == oldToken {
+		t.Fatal("rotation did not produce a fresh one-time key")
+	}
 	handler := Middleware(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-	for _, tc := range []struct{name, token string; want int}{{"old", oldToken, http.StatusUnauthorized}, {"new", newToken, http.StatusNoContent}} {
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{{"old", oldToken, http.StatusUnauthorized}, {"new", newToken, http.StatusNoContent}} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/records/1", nil)
 			req.Header.Set("Authorization", "Bearer "+tc.token)
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
-			if res.Code != tc.want { t.Fatalf("status=%d want=%d body=%s", res.Code, tc.want, res.Body) }
+			if res.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", res.Code, tc.want, res.Body)
+			}
 		})
 	}
 	encoded, err := json.Marshal(replacement)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(string(encoded), oldToken) || strings.Contains(string(encoded), newToken) || strings.Contains(string(encoded), "key_hash") {
 		t.Fatalf("rotation metadata exposed secret/hash: %s", encoded)
 	}
 }
 
-
 func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 	store := newMemoryKeyStore()
 	manager := NewKeyManager(store)
 	source, oldToken, err := manager.Create(context.Background(), "rotate through API", RoleWriter, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler := NewKeyHandler(manager)
 	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api-keys/%d/rotate", source.ID), strings.NewReader(`{}`))
 	req = req.WithContext(context.WithValue(req.Context(), principalContextKey{}, Principal{KeyID: 10, Role: RoleAdmin}))
@@ -505,45 +568,51 @@ func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 		t.Fatalf("rotation response=%d headers=%v body=%s", res.Code, res.Header(), res.Body)
 	}
 	var body struct {
-		APIKey string `json:"api_key"`
-		Role Role `json:"role"`
+		APIKey    string     `json:"api_key"`
+		Role      Role       `json:"role"`
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
-	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil { t.Fatal(err) }
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
 	if body.APIKey == "" || body.APIKey == oldToken || body.Role != RoleWriter || body.ExpiresAt != nil {
 		t.Fatalf("rotation response did not contain one-time replacement metadata: %+v", body)
 	}
 	listed, err := manager.List(context.Background(), KeyListFilter{})
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	encoded, err := json.Marshal(listed)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(string(encoded), body.APIKey) || strings.Contains(string(encoded), "key_hash") {
 		t.Fatalf("key list exposed rotation secret/hash: %s", encoded)
 	}
 }
 
 func TestRequiredPermission(t *testing.T) {
-tests := []struct {
-method string
-path   string
-want   Permission
-ok     bool
-}{
-{http.MethodPost, "/records", PermissionRecordsWrite, true},
-{http.MethodGet, "/records", PermissionRecordsRead, true},
-{http.MethodGet, "/records/42", PermissionRecordsRead, true},
-{http.MethodPatch, "/records/42", PermissionRecordsWrite, true},
-{http.MethodDelete, "/records/42", PermissionRecordsWrite, true},
-{http.MethodGet, "/api-keys", PermissionKeysManage, true},
-{http.MethodPost, "/api-keys", PermissionKeysManage, true},
-{http.MethodPatch, "/api-keys/1/role", PermissionKeysManage, true},
-{http.MethodGet, "/webhooks/1/deliveries", PermissionKeysManage, true},
-{http.MethodGet, "/healthz", "", false},
-}
-for _, test := range tests {
-got, ok := RequiredPermission(test.method, test.path)
-if got != test.want || ok != test.ok {
-t.Errorf("RequiredPermission(%q, %q) = %q, %t, want %q, %t", test.method, test.path, got, ok, test.want, test.ok)
-}
-}
+	tests := []struct {
+		method string
+		path   string
+		want   Permission
+		ok     bool
+	}{
+		{http.MethodPost, "/records", PermissionRecordsWrite, true},
+		{http.MethodGet, "/records", PermissionRecordsRead, true},
+		{http.MethodGet, "/records/42", PermissionRecordsRead, true},
+		{http.MethodPatch, "/records/42", PermissionRecordsWrite, true},
+		{http.MethodDelete, "/records/42", PermissionRecordsWrite, true},
+		{http.MethodGet, "/api-keys", PermissionKeysManage, true},
+		{http.MethodPost, "/api-keys", PermissionKeysManage, true},
+		{http.MethodPatch, "/api-keys/1/role", PermissionKeysManage, true},
+		{http.MethodGet, "/webhooks/1/deliveries", PermissionKeysManage, true},
+		{http.MethodGet, "/healthz", "", false},
+	}
+	for _, test := range tests {
+		got, ok := RequiredPermission(test.method, test.path)
+		if got != test.want || ok != test.ok {
+			t.Errorf("RequiredPermission(%q, %q) = %q, %t, want %q, %t", test.method, test.path, got, ok, test.want, test.ok)
+		}
+	}
 }

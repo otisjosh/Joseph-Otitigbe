@@ -41,6 +41,7 @@ var (
 	ErrInvalidExpiry         = errors.New("API key expiry must be in the future")
 	ErrKeyStorageUnavailable = errors.New("API key storage unavailable")
 	ErrLastAdmin             = errors.New("cannot remove the last active administrator")
+	ErrKeyInactive           = errors.New("API key is revoked or expired")
 	ErrRotationUnavailable   = errors.New("API key rotation unavailable")
 )
 
@@ -118,6 +119,7 @@ type KeyStore interface {
 	ListKeys(ctx context.Context, filter KeyListFilter) ([]KeyMetadata, error)
 	RevokeKey(ctx context.Context, id int64, actor *int64) (KeyMetadata, error)
 	ChangeKeyRole(ctx context.Context, id int64, role Role, actor *int64) (KeyMetadata, error)
+	UpdateKeyExpiry(ctx context.Context, id int64, expiresAt *time.Time, actor *int64) (KeyMetadata, error)
 	ListRoles(ctx context.Context) ([]RoleInfo, error)
 }
 
@@ -244,6 +246,20 @@ func (m *KeyManager) ChangeRole(ctx context.Context, id int64, role Role, actor 
 		return KeyMetadata{}, ErrInvalidRole
 	}
 	return m.store.ChangeKeyRole(ctx, id, role, actor)
+}
+
+func (m *KeyManager) UpdateExpiry(ctx context.Context, id int64, expiresAt *time.Time, actor *int64) (KeyMetadata, error) {
+	if id < 1 {
+		return KeyMetadata{}, ErrKeyNotFound
+	}
+	if expiresAt != nil {
+		expiry := expiresAt.UTC()
+		if !m.now().UTC().Before(expiry) {
+			return KeyMetadata{}, ErrInvalidExpiry
+		}
+		expiresAt = &expiry
+	}
+	return m.store.UpdateKeyExpiry(ctx, id, expiresAt, actor)
 }
 
 func (m *KeyManager) Roles(ctx context.Context) ([]RoleInfo, error) {

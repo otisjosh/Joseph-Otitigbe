@@ -499,6 +499,67 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /api-keys/{id}/expiry:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Positive API key database ID without leading zeroes.
+        schema:
+          type: string
+          pattern: '^[1-9][0-9]*$'
+    patch:
+      operationId: updateAPIKeyExpiry
+      summary: Update or clear an API key expiry
+      description: |
+        Requires keys:manage. Sets a future expiry or clears it with null.
+        Revoked or already expired keys cannot be reactivated; rotate them
+        instead. The key secret and role are unchanged, and every change is
+        audited as api_key.expiry_changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/APIKeyExpiryInput'
+            examples:
+              set:
+                summary: Set a future expiry
+                value:
+                  expires_at: '2027-01-01T00:00:00Z'
+              clear:
+                summary: Remove the expiry
+                value:
+                  expires_at: null
+      responses:
+        '200':
+          description: Expiry updated; safe key metadata returned.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKeyMetadata'
+        '400':
+          description: Invalid ID, JSON, or expiry timestamp.
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: No API key exists with that ID.
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: The key is revoked or already expired.
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /api-keys/{id}/rotate:
     parameters:
       - name: id
@@ -1329,6 +1390,15 @@ components:
           type: [string, 'null']
           format: date-time
           description: Optional future RFC 3339 timestamp to replace the source expiry. Omitted or null preserves the source expiry; this field cannot clear an existing expiry.
+    APIKeyExpiryInput:
+      type: object
+      additionalProperties: false
+      required: [expires_at]
+      properties:
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+          description: Future RFC 3339 timestamp to set, or null to remove the expiry.
     RoleInput:
       type: object
       additionalProperties: false
@@ -1426,7 +1496,7 @@ components:
           format: int64
         action:
           type: string
-          description: Currently record.created, record.updated, record.deleted, api_key.created, api_key.rotated, api_key.role_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.deleted, or authentication.attempt.
+          description: Currently record.created, record.updated, record.deleted, api_key.created, api_key.rotated, api_key.role_changed, api_key.expiry_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.deleted, or authentication.attempt.
         resource_type:
           type: string
           enum: [record, api_key, authentication, webhook_endpoint]

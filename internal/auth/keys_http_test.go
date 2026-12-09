@@ -140,3 +140,122 @@ func TestKeyManagerListRejectsInvalidFilter(t *testing.T) {
 		t.Fatalf("invalid status error = %v", err)
 	}
 }
+
+func patchKeyExpiry(t *testing.T, handler http.Handler, id int64, body string, principal *Principal) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api-keys/%d/expiry", id), strings.NewReader(body))
+	if principal != nil {
+		req = req.WithContext(ContextWithPrincipal(req.Context(), *principal))
+	}
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	return res
+}
+
+func TestKeyHandlerUpdatesAndClearsExpiry(t *testing.T) {
+	handler, store, ids := newFilteredKeyHandler(t)
+	admin := Principal{KeyID: ids["admin"], Role: RoleAdmin}
+	future := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+
+	res := patchKeyExpiry(t, handler, ids["reader"], fmt.Sprintf(`{"expires_at":%q}`, future.Format(time.RFC3339)), &admin)
+	if res.Code != http.StatusOK {
+		t.Fatalf("set expiry = %d %s", res.Code, res.Body)
+	}
+	var updated KeyMetadata
+	if err := json.Unmarshal(res.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.ExpiresAt == nil || !updated.ExpiresAt.Equal(future) {
+		t.Fatalf("expiry = %v, want %v", updated.ExpiresAt, future)
+	}
+	store.mu.Lock()
+	storedExpiry := store.metadata[ids["reader"]].ExpiresAt
+	credentialExpiry := store.credentials[store.metadata[ids["reader"]].PublicID].ExpiresAt
+	store.mu.Unlock()
+	if storedExpiry == nil || !storedExpiry.Equal(future) {
+		t.Fatalf("stored expiry = %v, want %v", storedExpiry, future)
+	}
+	if credentialExpiry == nil || !credentialExpiry.Equal(future) {
+		t.Fatalf("credential expiry = %v, want %v", credentialExpiry, future)
+	}
+
+	res = patchKeyExpiry(t, handler, ids["reader"], `{"expires_at":null}`, &admin)
+	if res.Code != http.StatusOK {
+		t.Fatalf("clear expiry = %d %s", res.Code, res.Body)
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.ExpiresAt != nil {
+		t.Fatalf("cleared expiry = %v, want nil", updated.ExpiresAt)
+	}
+	store.mu.Lock()
+	storedExpiry = store.metadata[ids["reader"]].ExpiresAt
+	credentialExpiry = store.credentials[store.metadata[ids["reader"]].PublicID].ExpiresAt
+	store.mu.Unlock()
+	if storedExpiry != nil || credentialExpiry != nil {
+		t.Fatalf("cleared stored=%v credential=%v, want nil", storedExpiry, credentialExpiry)
+	}
+}
+
+func TestKeyHandlerExpiryErrors(t *testing.T) {
+	handler, _, ids := newFilteredKeyHandler(t)
+	admin := Principal{KeyID: ids["admin"], Role: RoleAdmin}
+	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	cases := []struct {
+		name      string
+		id        int64
+		body      string
+		principal *Principal
+		status    int
+		code      string
+	}{
+		{"missing body", ids["reader"], ``, &admin, http.StatusBadRequest, "invalid_json"},
+		{"missing field", ids["reader"], `{}`, &admin, http.StatusBadRequest, "invalid_json"},
+		{"malformed timestamp", ids["reader"], `{"expires_at":"not-a-time"}`, &admin, http.StatusBadRequest, "invalid_json"},
+		{"wrong type", ids["reader"], `{"expires_at":123}`, &admin, http.StatusBadRequest, "invalid_json"},
+		{"unknown field", ids["reader"], `{"expires_at":null,"name":"x"}`, &admin, http.StatusBadRequest, "invalid_json"},
+		{"past timestamp", ids["reader"], fmt.Sprintf(`{"expires_at":%q}`, past), &admin, http.StatusBadRequest, "invalid_expiry"},
+		{"invalid id", 0, `{"expires_at":null}`, &admin, http.StatusBadRequest, "invalid_api_key_id"},
+		{"missing key", 999999, `{"expires_at":null}`, &admin, http.StatusNotFound, "api_key_not_found"},
+		{"revoked key", ids["revoked"], `{"expires_at":null}`, &admin, http.StatusConflict, "api_key_inactive"},
+		{"expired key", ids["expired"], `{"expires_at":null}`, &admin, http.StatusConflict, "api_key_inactive"},
+		{"unauthenticated", ids["reader"], `{"expires_at":null}`, nil, http.StatusUnauthorized, "authentication_required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := patchKeyExpiry(t, handler, tc.id, tc.body, tc.principal)
+			if res.Code != tc.status || !strings.Contains(res.Body.String(), tc.code) {
+				t.Fatalf("status = %d body=%s, want %d %s", res.Code, res.Body, tc.status, tc.code)
+			}
+		})
+	}
+
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api-keys/%d/expiry", ids["reader"]), nil)
+	req = req.WithContext(ContextWithPrincipal(req.Context(), admin))
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusMethodNotAllowed || res.Header().Get("Allow") != http.MethodPatch {
+		t.Fatalf("GET expiry = %d Allow=%q, want 405 PATCH", res.Code, res.Header().Get("Allow"))
+	}
+}
+
+func TestKeyManagerUpdateExpiryValidatesInput(t *testing.T) {
+	store := newMemoryKeyStore()
+	manager := NewKeyManager(store)
+	ctx := context.Background()
+	metadata, _, err := manager.Create(ctx, "expiring", RoleReader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.UpdateExpiry(ctx, 0, nil, nil); err != ErrKeyNotFound {
+		t.Fatalf("invalid id error = %v", err)
+	}
+	past := time.Now().UTC().Add(-time.Minute)
+	if _, err := manager.UpdateExpiry(ctx, metadata.ID, &past, nil); err != ErrInvalidExpiry {
+		t.Fatalf("past expiry error = %v", err)
+	}
+	if _, err := manager.UpdateExpiry(ctx, 999999, nil, nil); err != ErrKeyNotFound {
+		t.Fatalf("missing key error = %v", err)
+	}
+}
