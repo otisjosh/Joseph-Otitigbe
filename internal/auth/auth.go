@@ -414,6 +414,11 @@ func RequiredPermission(method, path string) (Permission, bool) {
 			return PermissionRecordsWrite, true
 		}
 		return PermissionRecordsRead, true
+	case path == "/records/bulk":
+		if method == http.MethodPost {
+			return PermissionRecordsWrite, true
+		}
+		return PermissionRecordsRead, true
 	case strings.HasPrefix(path, "/records/"):
 		if method == http.MethodPatch || method == http.MethodDelete {
 			return PermissionRecordsWrite, true

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/mail"
@@ -13,7 +14,10 @@ import (
 	"time"
 )
 
-const maxRequestBody = 1 << 20
+const (
+	maxRequestBody = 1 << 20
+	MaxBulkRecords = 100
+)
 
 var (
 	ErrInvalidRecord = errors.New("name and a valid email are required")
@@ -30,6 +34,11 @@ type Record struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type RecordInput struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
 type UpdateInput struct {
 	Name  *string `json:"name"`
 	Email *string `json:"email"`
@@ -37,6 +46,7 @@ type UpdateInput struct {
 
 type Repository interface {
 	Create(ctx context.Context, name, email string) (Record, error)
+	BulkCreate(ctx context.Context, inputs []RecordInput) ([]Record, error)
 	Get(ctx context.Context, id int64) (Record, error)
 	List(ctx context.Context, options ListOptions) (ListResult, error)
 	Update(ctx context.Context, id int64, input UpdateInput) (Record, error)
@@ -119,29 +129,56 @@ func ValidateUpdate(input UpdateInput) (UpdateInput, error) {
 }
 
 func (s *Store) Create(ctx context.Context, name, email string) (Record, error) {
-	if err := ctx.Err(); err != nil {
-		return Record{}, err
-	}
-	name, email, err := ValidateRecord(name, email)
+	created, err := s.BulkCreate(ctx, []RecordInput{{Name: name, Email: email}})
 	if err != nil {
 		return Record{}, err
 	}
+	return created[0], nil
+}
 
-	key := normalizeEmail(email)
+func (s *Store) BulkCreate(ctx context.Context, inputs []RecordInput) ([]Record, error) {
+	if len(inputs) == 0 || len(inputs) > MaxBulkRecords {
+		return nil, ErrInvalidRecord
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	normalized := make([]RecordInput, len(inputs))
+	seen := make(map[string]struct{}, len(inputs))
+	for i, input := range inputs {
+		name, email, err := ValidateRecord(input.Name, input.Email)
+		if err != nil {
+			return nil, err
+		}
+		key := normalizeEmail(email)
+		if _, exists := seen[key]; exists {
+			return nil, ErrDuplicate
+		}
+		seen[key] = struct{}{}
+		normalized[i] = RecordInput{Name: name, Email: email}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return Record{}, err
+		return nil, err
 	}
-	if _, exists := s.emails[key]; exists {
-		return Record{}, ErrDuplicate
+	for key := range seen {
+		if _, exists := s.emails[key]; exists {
+			return nil, ErrDuplicate
+		}
 	}
 	now := s.now().UTC()
-	record := Record{ID: s.nextID, Name: name, Email: email, CreatedAt: now, UpdatedAt: now}
-	s.nextID++
-	s.records[record.ID] = record
-	s.emails[key] = record.ID
-	return record, nil
+	created := make([]Record, 0, len(normalized))
+	for _, input := range normalized {
+		record := Record{ID: s.nextID, Name: input.Name, Email: input.Email, CreatedAt: now, UpdatedAt: now}
+		s.nextID++
+		s.records[record.ID] = record
+		s.emails[normalizeEmail(record.Email)] = record.ID
+		created = append(created, record)
+	}
+	return created, nil
 }
 
 func (s *Store) Get(ctx context.Context, id int64) (Record, error) {
@@ -234,6 +271,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			methodNotAllowed(w, "GET, POST")
 		}
+	case r.URL.Path == "/records/bulk":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		h.bulkCreateRecords(w, r)
 	case strings.HasPrefix(r.URL.Path, "/records/"):
 		h.manageRecord(w, r)
 	default:
@@ -304,6 +347,56 @@ func (h *Handler) createRecord(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "unable to create record")
 	default:
 		writeJSON(w, http.StatusCreated, record)
+	}
+}
+
+func (h *Handler) bulkCreateRecords(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var input struct {
+		Records []RecordInput `json:"records"`
+	}
+	if err := decoder.Decode(&input); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the 1 MiB limit")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a records array")
+		}
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain exactly one JSON object")
+		return
+	}
+	if len(input.Records) == 0 || len(input.Records) > MaxBulkRecords {
+		writeError(w, http.StatusBadRequest, "invalid_record", "records must contain between 1 and 100 items")
+		return
+	}
+	for i := range input.Records {
+		name, email, err := ValidateRecord(input.Records[i].Name, input.Records[i].Email)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_record", fmt.Sprintf("record %d: %s", i+1, err.Error()))
+			return
+		}
+		input.Records[i] = RecordInput{Name: name, Email: email}
+	}
+	created, err := h.repository.BulkCreate(r.Context(), input.Records)
+	switch {
+	case errors.Is(err, ErrDuplicate):
+		writeError(w, http.StatusConflict, "duplicate_record", err.Error())
+	case errors.Is(err, ErrInvalidRecord):
+		writeError(w, http.StatusBadRequest, "invalid_record", err.Error())
+	case errors.Is(err, ErrUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "record storage is temporarily unavailable")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to create records")
+	default:
+		writeJSON(w, http.StatusCreated, struct {
+			Records []Record `json:"records"`
+		}{Records: created})
 	}
 }
 

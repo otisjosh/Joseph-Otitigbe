@@ -595,4 +595,37 @@ func TestAPIRouteContract(t *testing.T) {
 	assertError(request(http.MethodGet, "/audit-logs?limit=1&limit=2", adminToken, ""), http.StatusBadRequest, "invalid_query")
 	assertError(request(http.MethodPost, "/audit-logs", adminToken, ""), http.StatusMethodNotAllowed, "method_not_allowed")
 	assertError(request(http.MethodPost, "/roles", adminToken, ""), http.StatusMethodNotAllowed, "method_not_allowed")
+
+	bulkBody := `{"records":[{"name":"Bulk One","email":"bulk-one@example.test"},{"name":"Bulk Two","email":"bulk-two@example.test"}]}`
+	bulkResponse := request(http.MethodPost, "/records/bulk", writerToken, bulkBody)
+	if bulkResponse.Code != http.StatusCreated {
+		t.Fatalf("POST /records/bulk = %d %q, want 201", bulkResponse.Code, bulkResponse.Body.String())
+	}
+	var bulkCreated struct {
+		Records []records.Record `json:"records"`
+	}
+	if err := json.Unmarshal(bulkResponse.Body.Bytes(), &bulkCreated); err != nil || len(bulkCreated.Records) != 2 || bulkCreated.Records[0].Name != "Bulk One" || bulkCreated.Records[1].Name != "Bulk Two" {
+		t.Fatalf("POST /records/bulk response invalid: err=%v records=%+v", err, bulkCreated.Records)
+	}
+	if res := request(http.MethodGet, fmt.Sprintf("/records/%d", bulkCreated.Records[0].ID), readerToken, ""); res.Code != http.StatusOK {
+		t.Fatalf("GET bulk-created record = %d, want 200", res.Code)
+	}
+	assertError(request(http.MethodPost, "/records/bulk", readerToken, bulkBody), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"New","email":"bulk-new@example.test"},{"name":"Duplicate","email":"BULK-ONE@example.test"}]}`), http.StatusConflict, "duplicate_record")
+	notCreated := request(http.MethodGet, "/records?email=bulk-new@example.test&limit=10", readerToken, "")
+	var notCreatedPage struct {
+		Records []records.Record `json:"records"`
+	}
+	if notCreated.Code != http.StatusOK || json.Unmarshal(notCreated.Body.Bytes(), &notCreatedPage) != nil || len(notCreatedPage.Records) != 0 {
+		t.Fatalf("failed bulk batch created records: status=%d body=%s", notCreated.Code, notCreated.Body.String())
+	}
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[]}`), http.StatusBadRequest, "invalid_record")
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"Bad","email":"bad"}]}`), http.StatusBadRequest, "invalid_record")
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"Ada","email":"ada@example.test"}],"extra":true}`), http.StatusBadRequest, "invalid_json")
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"Ada","email":"ada@example.test"}]} trailing`), http.StatusBadRequest, "invalid_json")
+	bulkMethod := request(http.MethodGet, "/records/bulk", writerToken, "")
+	assertError(bulkMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if bulkMethod.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET /records/bulk Allow = %q, want POST", bulkMethod.Header().Get("Allow"))
+	}
 }
