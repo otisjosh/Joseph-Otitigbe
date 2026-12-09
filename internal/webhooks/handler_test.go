@@ -21,12 +21,15 @@ type handlerStore struct {
 	createErr        error
 	listErr          error
 	getErr           error
+	updateErr        error
 	deleteErr        error
 	deliveriesErr    error
 	replayErr        error
 	replayed         Delivery
 	replayEndpointID int64
 	replayDeliveryID int64
+	updatedID        int64
+	updatedActor     *int64
 }
 
 func (s *handlerStore) CreateEndpoint(_ context.Context, endpoint Endpoint, secret string) (Endpoint, error) {
@@ -35,6 +38,7 @@ func (s *handlerStore) CreateEndpoint(_ context.Context, endpoint Endpoint, secr
 	}
 	endpoint.ID = 1
 	endpoint.CreatedAt = time.Now().UTC()
+	endpoint.UpdatedAt = endpoint.CreatedAt
 	s.created = endpoint
 	s.createdSecret = secret
 	s.endpoints = append(s.endpoints, endpoint)
@@ -54,6 +58,34 @@ func (s *handlerStore) GetEndpoint(_ context.Context, id int64) (Endpoint, error
 		if endpoint.ID == id {
 			return endpoint, nil
 		}
+	}
+	return Endpoint{}, ErrNotFound
+}
+func (s *handlerStore) UpdateEndpoint(_ context.Context, id int64, update EndpointUpdate, actorID *int64) (Endpoint, error) {
+	if s.updateErr != nil {
+		return Endpoint{}, s.updateErr
+	}
+	for i, endpoint := range s.endpoints {
+		if endpoint.ID != id {
+			continue
+		}
+		if update.Name != nil {
+			endpoint.Name = *update.Name
+		}
+		if update.URL != nil {
+			endpoint.URL = *update.URL
+		}
+		if update.EventTypes != nil {
+			endpoint.EventTypes = append([]string(nil), update.EventTypes...)
+		}
+		if update.Active != nil {
+			endpoint.Active = *update.Active
+		}
+		endpoint.UpdatedAt = time.Now().UTC()
+		s.endpoints[i] = endpoint
+		s.updatedID = id
+		s.updatedActor = actorID
+		return endpoint, nil
 	}
 	return Endpoint{}, ErrNotFound
 }
@@ -179,6 +211,46 @@ func TestHandlerCreatesListsGetsAndDeletesEndpoints(t *testing.T) {
 	}
 }
 
+func TestHandlerUpdatesEndpoint(t *testing.T) {
+	store := &handlerStore{endpoints: []Endpoint{{
+		ID:         1,
+		Name:       "Old",
+		URL:        "https://old.example/hooks",
+		EventTypes: []string{EventRecordCreated},
+		Active:     true,
+	}}}
+	handler := NewHandler(store, allowAllURL)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, handlerRequest(http.MethodPatch, "/webhooks/1",
+		`{"name":"New","url":"https://new.example/hooks","event_types":["record.updated","record.updated"],"active":false}`, true))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("PATCH status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var updated Endpoint
+	if err := json.Unmarshal(recorder.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode update response: %v", err)
+	}
+	if updated.ID != 1 || updated.Name != "New" || updated.URL != "https://new.example/hooks" || updated.Active {
+		t.Fatalf("updated endpoint = %+v, want name, URL, and inactive status", updated)
+	}
+	if len(updated.EventTypes) != 1 || updated.EventTypes[0] != EventRecordUpdated {
+		t.Fatalf("updated events = %v, want one record.updated event", updated.EventTypes)
+	}
+	if updated.UpdatedAt.IsZero() {
+		t.Fatal("updated_at is zero")
+	}
+	if store.updatedID != 1 || store.updatedActor == nil || *store.updatedActor != 99 {
+		t.Fatalf("store update id/actor = %d/%v, want 1/99", store.updatedID, store.updatedActor)
+	}
+
+	empty := httptest.NewRecorder()
+	handler.ServeHTTP(empty, handlerRequest(http.MethodPatch, "/webhooks/1", `{}`, true))
+	if empty.Code != http.StatusBadRequest {
+		t.Fatalf("empty update status = %d, want 400", empty.Code)
+	}
+}
+
 func TestHandlerRejectsInvalidWebhookRequests(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -198,6 +270,12 @@ func TestHandlerRejectsInvalidWebhookRequests(t *testing.T) {
 		{name: "blocked url", method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"]}`, principal: true, validator: func(context.Context, *url.URL) error { return ErrBlockedDestination }, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook_url"},
 		{name: "missing principal", method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"]}`, validator: allowAllURL, wantStatus: http.StatusUnauthorized, wantCode: "authentication_required"},
 		{name: "invalid id", method: http.MethodGet, path: "/webhooks/abc", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook_id"},
+		{name: "empty update", method: http.MethodPatch, path: "/webhooks/1", body: `{}`, principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook"},
+		{name: "update unknown field", method: http.MethodPatch, path: "/webhooks/1", body: `{"name":"Billing","extra":1}`, principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_json"},
+		{name: "update invalid event", method: http.MethodPatch, path: "/webhooks/1", body: `{"event_types":["record.archived"]}`, principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_event_type"},
+		{name: "update blocked url", method: http.MethodPatch, path: "/webhooks/1", body: `{"url":"https://example.com"}`, principal: true, validator: func(context.Context, *url.URL) error { return ErrBlockedDestination }, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook_url"},
+		{name: "update missing principal", method: http.MethodPatch, path: "/webhooks/1", body: `{"name":"Billing"}`, validator: allowAllURL, wantStatus: http.StatusUnauthorized, wantCode: "authentication_required"},
+		{name: "update method not allowed", method: http.MethodPut, path: "/webhooks/1", principal: true, validator: allowAllURL, wantStatus: http.StatusMethodNotAllowed, wantCode: "method_not_allowed", wantAllow: "GET, PATCH, DELETE"},
 		{name: "invalid limit", method: http.MethodGet, path: "/webhooks/1/deliveries?limit=0", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_limit"},
 		{name: "unknown query", method: http.MethodGet, path: "/webhooks/1/deliveries?foo=bar", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_query"},
 		{name: "method not allowed", method: http.MethodPut, path: "/webhooks", principal: true, validator: allowAllURL, wantStatus: http.StatusMethodNotAllowed, wantCode: "method_not_allowed", wantAllow: "GET, POST"},
@@ -243,6 +321,8 @@ func TestHandlerMapsStoreFailures(t *testing.T) {
 		{name: "create unavailable", store: &handlerStore{createErr: ErrUnavailable}, method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"]}`, wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
 		{name: "list unavailable", store: &handlerStore{listErr: ErrUnavailable}, method: http.MethodGet, path: "/webhooks", wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
 		{name: "get missing", store: &handlerStore{getErr: ErrNotFound}, method: http.MethodGet, path: "/webhooks/1", wantStatus: http.StatusNotFound, wantCode: "webhook_not_found"},
+		{name: "update missing", store: &handlerStore{updateErr: ErrNotFound}, method: http.MethodPatch, path: "/webhooks/1", body: `{"name":"Billing"}`, wantStatus: http.StatusNotFound, wantCode: "webhook_not_found"},
+		{name: "update unavailable", store: &handlerStore{updateErr: ErrUnavailable}, method: http.MethodPatch, path: "/webhooks/1", body: `{"name":"Billing"}`, wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
 		{name: "delete missing", store: &handlerStore{deleteErr: ErrNotFound}, method: http.MethodDelete, path: "/webhooks/1", wantStatus: http.StatusNotFound, wantCode: "webhook_not_found"},
 		{name: "deliveries unavailable", store: &handlerStore{deliveriesErr: ErrUnavailable}, method: http.MethodGet, path: "/webhooks/1/deliveries", wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
 	}

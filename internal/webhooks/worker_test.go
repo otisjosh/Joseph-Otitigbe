@@ -34,6 +34,9 @@ func (s *fakeWorkerStore) ListEndpoints(context.Context) ([]Endpoint, error) { r
 func (s *fakeWorkerStore) GetEndpoint(context.Context, int64) (Endpoint, error) {
 	return Endpoint{}, nil
 }
+func (s *fakeWorkerStore) UpdateEndpoint(context.Context, int64, EndpointUpdate, *int64) (Endpoint, error) {
+	return Endpoint{}, nil
+}
 func (s *fakeWorkerStore) DeleteEndpoint(context.Context, int64, *int64) (Endpoint, error) {
 	return Endpoint{}, nil
 }
