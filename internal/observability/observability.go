@@ -92,6 +92,9 @@ func routeTemplate(path string) string {
 	case "/healthz", "/readyz", "/records", "/api-keys", "/roles", "/audit-logs", "/webhooks":
 		return path
 	}
+	if path == "/records/bulk" {
+		return "/records/bulk"
+	}
 	if strings.HasPrefix(path, "/records/") {
 		return "/records/{id}"
 	}

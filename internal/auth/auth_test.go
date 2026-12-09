@@ -319,8 +319,10 @@ func TestMiddlewareRequiresValidBearerAndEnforcesRole(t *testing.T) {
 		{"malformed token", http.MethodGet, "/records/1", "Bearer atlas_bad", http.StatusUnauthorized, "invalid_api_key"},
 		{"wrong secret", http.MethodGet, "/records/1", "Bearer " + readerToken[:strings.LastIndex(readerToken, ".")+1] + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", http.StatusUnauthorized, "invalid_api_key"},
 		{"reader denied write", http.MethodPost, "/records", "Bearer " + readerToken, http.StatusForbidden, "permission_denied"},
+		{"reader denied bulk write", http.MethodPost, "/records/bulk", "Bearer " + readerToken, http.StatusForbidden, "permission_denied"},
 		{"reader may read", http.MethodGet, "/records/1", "Bearer " + readerToken, http.StatusNoContent, ""},
 		{"writer may create", http.MethodPost, "/records", "Bearer " + writerToken, http.StatusNoContent, ""},
+		{"writer may bulk create", http.MethodPost, "/records/bulk", "Bearer " + writerToken, http.StatusNoContent, ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -599,6 +601,7 @@ func TestRequiredPermission(t *testing.T) {
 		ok     bool
 	}{
 		{http.MethodPost, "/records", PermissionRecordsWrite, true},
+		{http.MethodPost, "/records/bulk", PermissionRecordsWrite, true},
 		{http.MethodGet, "/records", PermissionRecordsRead, true},
 		{http.MethodGet, "/records/42", PermissionRecordsRead, true},
 		{http.MethodPatch, "/records/42", PermissionRecordsWrite, true},

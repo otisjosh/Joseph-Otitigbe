@@ -76,6 +76,7 @@ func TestRouteTemplateMapsWebhookRoutes(t *testing.T) {
 		"/webhooks/7/deliveries":    "/webhooks/{id}/deliveries",
 		"/webhooks/7/rotate-secret": "/webhooks/{id}/rotate-secret",
 		"/records/7":                "/records/{id}",
+		"/records/bulk":             "/records/bulk",
 		"/api-keys/7/role":          "/api-keys/{id}/role",
 		"/unknown":                  "unmatched",
 	}

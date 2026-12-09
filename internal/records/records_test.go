@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,12 +29,55 @@ func TestCreateValidatesAndDetectsDuplicates(t *testing.T) {
 	}
 }
 
+func TestStoreBulkCreateIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	store := NewStore()
+	created, err := store.BulkCreate(ctx, []RecordInput{
+		{Name: " Ada Lovelace ", Email: " ada@example.com "},
+		{Name: "Grace Hopper", Email: "grace@example.com"},
+	})
+	if err != nil {
+		t.Fatalf("BulkCreate() error = %v", err)
+	}
+	if len(created) != 2 || created[0].ID != 1 || created[0].Name != "Ada Lovelace" || created[0].Email != "ada@example.com" || created[1].ID != 2 {
+		t.Fatalf("BulkCreate() = %+v, want two normalized records", created)
+	}
+	if _, err := store.BulkCreate(ctx, []RecordInput{
+		{Name: "Alan Turing", Email: "alan@example.com"},
+		{Name: "Duplicate", Email: "ADA@example.com"},
+	}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate batch error = %v, want ErrDuplicate", err)
+	}
+	if _, err := store.Get(ctx, 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get() after failed batch error = %v, want ErrNotFound", err)
+	}
+	if _, err := store.BulkCreate(ctx, []RecordInput{{Name: "Existing", Email: "ada@example.com"}}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("existing duplicate error = %v, want ErrDuplicate", err)
+	}
+	if _, err := store.BulkCreate(ctx, []RecordInput{{Name: "Bad", Email: "not-an-email"}}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("invalid batch error = %v, want ErrInvalidRecord", err)
+	}
+	if _, err := store.BulkCreate(ctx, nil); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("empty batch error = %v, want ErrInvalidRecord", err)
+	}
+	tooMany := make([]RecordInput, MaxBulkRecords+1)
+	for i := range tooMany {
+		tooMany[i] = RecordInput{Name: "Valid", Email: fmt.Sprintf("valid-%d@example.com", i)}
+	}
+	if _, err := store.BulkCreate(ctx, tooMany); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("oversized batch error = %v, want ErrInvalidRecord", err)
+	}
+}
+
 func TestStoreHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	store := NewStore()
 	if _, err := store.Create(ctx, "Ada", "ada@example.com"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Create() error = %v, want context.Canceled", err)
+	}
+	if _, err := store.BulkCreate(ctx, []RecordInput{{Name: "Ada", Email: "ada@example.com"}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("BulkCreate() error = %v, want context.Canceled", err)
 	}
 	if _, err := store.Get(ctx, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Get() error = %v, want context.Canceled", err)
@@ -97,6 +141,67 @@ func TestHandlerCreateDuplicateAndGet(t *testing.T) {
 	get := performRequest(handler, http.MethodGet, "/records/1", "")
 	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), "ada@example.com") {
 		t.Fatalf("GET response = %d %q", get.Code, get.Body.String())
+	}
+}
+
+func TestHandlerBulkCreatesRecords(t *testing.T) {
+	handler := NewHandler(NewStore())
+	res := performRequest(handler, http.MethodPost, "/records/bulk", `{"records":[{"name":" Ada ","email":" ada@example.com "},{"name":"Grace","email":"grace@example.com"}]}`)
+	if res.Code != http.StatusCreated {
+		t.Fatalf("POST /records/bulk = %d %q, want 201", res.Code, res.Body.String())
+	}
+	var created struct {
+		Records []Record `json:"records"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil || len(created.Records) != 2 || created.Records[0].ID != 1 || created.Records[0].Name != "Ada" || created.Records[1].ID != 2 {
+		t.Fatalf("bulk create response = %+v, error = %v", created, err)
+	}
+
+	duplicate := performRequest(handler, http.MethodPost, "/records/bulk", `{"records":[{"name":"Alan","email":"alan@example.com"},{"name":"Duplicate","email":"ADA@example.com"}]}`)
+	if duplicate.Code != http.StatusConflict || !strings.Contains(duplicate.Body.String(), "duplicate_record") {
+		t.Fatalf("duplicate bulk response = %d %q, want 409 duplicate_record", duplicate.Code, duplicate.Body.String())
+	}
+	if res := performRequest(handler, http.MethodGet, "/records/3", ""); res.Code != http.StatusNotFound {
+		t.Fatalf("record 3 after failed batch = %d, want 404", res.Code)
+	}
+
+	for _, test := range []struct {
+		body string
+		code string
+	}{
+		{`{"records":[]}`, "invalid_record"},
+		{`{"records":[{"name":"Bad","email":"not-an-email"}]}`, "invalid_record"},
+		{`{"records":[{"name":"No Email"}]}`, "invalid_record"},
+		{`{"records":[{"name":"Ada","email":"ada@example.com"}],"extra":true}`, "invalid_json"},
+		{`{"records":[{"name":"Ada","email":"ada@example.com"}]} trailing`, "invalid_json"},
+	} {
+		res := performRequest(handler, http.MethodPost, "/records/bulk", test.body)
+		if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), test.code) {
+			t.Errorf("bulk body %q = %d %q, want 400 %s", test.body, res.Code, res.Body.String(), test.code)
+		}
+	}
+
+	var tooMany strings.Builder
+	tooMany.WriteString(`{"records":[`)
+	for i := 0; i <= MaxBulkRecords; i++ {
+		if i > 0 {
+			tooMany.WriteString(",")
+		}
+		fmt.Fprintf(&tooMany, `{"name":"Person %d","email":"person-%d@example.com"}`, i, i)
+	}
+	tooMany.WriteString("]}")
+	if res := performRequest(handler, http.MethodPost, "/records/bulk", tooMany.String()); res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "invalid_record") {
+		t.Fatalf("oversized bulk batch = %d %q, want 400 invalid_record", res.Code, res.Body.String())
+	}
+
+	oversized := performRequest(handler, http.MethodPost, "/records/bulk", `{"records":[{"name":"`+strings.Repeat("a", maxRequestBody)+`","email":"ada@example.com"}]}`)
+	if oversized.Code != http.StatusRequestEntityTooLarge || !strings.Contains(oversized.Body.String(), "request_too_large") {
+		t.Fatalf("oversized bulk request = %d %q, want 413 request_too_large", oversized.Code, oversized.Body.String())
+	}
+
+	method := performRequest(handler, http.MethodGet, "/records/bulk", "")
+	if method.Code != http.StatusMethodNotAllowed || method.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET /records/bulk = %d Allow=%q, want 405 Allow POST", method.Code, method.Header().Get("Allow"))
 	}
 }
 
@@ -246,6 +351,10 @@ func (f failedRepository) Create(context.Context, string, string) (Record, error
 	return Record{}, f.err
 }
 
+func (f failedRepository) BulkCreate(context.Context, []RecordInput) ([]Record, error) {
+	return nil, f.err
+}
+
 func (f failedRepository) Get(context.Context, int64) (Record, error) {
 	return Record{}, f.err
 }
@@ -267,6 +376,10 @@ func TestHandlerReturnsServiceUnavailableForStorageErrors(t *testing.T) {
 	create := performRequest(handler, http.MethodPost, "/records", `{"name":"Ada","email":"ada@example.com"}`)
 	if create.Code != http.StatusServiceUnavailable || !strings.Contains(create.Body.String(), "storage_unavailable") {
 		t.Fatalf("create response = %d %q, want 503 storage_unavailable", create.Code, create.Body.String())
+	}
+	bulk := performRequest(handler, http.MethodPost, "/records/bulk", `{"records":[{"name":"Ada","email":"ada@example.com"}]}`)
+	if bulk.Code != http.StatusServiceUnavailable || !strings.Contains(bulk.Body.String(), "storage_unavailable") {
+		t.Fatalf("bulk create response = %d %q, want 503 storage_unavailable", bulk.Code, bulk.Body.String())
 	}
 	get := performRequest(handler, http.MethodGet, "/records/1", "")
 	if get.Code != http.StatusServiceUnavailable || !strings.Contains(get.Body.String(), "storage_unavailable") {
