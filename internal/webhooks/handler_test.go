@@ -1,0 +1,258 @@
+package webhooks
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
+)
+
+type handlerStore struct {
+	endpoints     []Endpoint
+	deliveries    []Delivery
+	created       Endpoint
+	createdSecret string
+	createErr     error
+	listErr       error
+	getErr        error
+	deleteErr     error
+	deliveriesErr error
+}
+
+func (s *handlerStore) CreateEndpoint(_ context.Context, endpoint Endpoint, secret string) (Endpoint, error) {
+	if s.createErr != nil {
+		return Endpoint{}, s.createErr
+	}
+	endpoint.ID = 1
+	endpoint.CreatedAt = time.Now().UTC()
+	s.created = endpoint
+	s.createdSecret = secret
+	s.endpoints = append(s.endpoints, endpoint)
+	return endpoint, nil
+}
+func (s *handlerStore) ListEndpoints(context.Context) ([]Endpoint, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.endpoints, nil
+}
+func (s *handlerStore) GetEndpoint(_ context.Context, id int64) (Endpoint, error) {
+	if s.getErr != nil {
+		return Endpoint{}, s.getErr
+	}
+	for _, endpoint := range s.endpoints {
+		if endpoint.ID == id {
+			return endpoint, nil
+		}
+	}
+	return Endpoint{}, ErrNotFound
+}
+func (s *handlerStore) DeleteEndpoint(_ context.Context, id int64, _ *int64) (Endpoint, error) {
+	if s.deleteErr != nil {
+		return Endpoint{}, s.deleteErr
+	}
+	for i, endpoint := range s.endpoints {
+		if endpoint.ID == id {
+			endpoint.Active = false
+			s.endpoints[i] = endpoint
+			return endpoint, nil
+		}
+	}
+	return Endpoint{}, ErrNotFound
+}
+func (s *handlerStore) ListDeliveries(context.Context, int64, int) ([]Delivery, error) {
+	if s.deliveriesErr != nil {
+		return nil, s.deliveriesErr
+	}
+	return s.deliveries, nil
+}
+func (s *handlerStore) ClaimDeliveries(context.Context, int) ([]DeliveryJob, error) {
+	return nil, nil
+}
+func (s *handlerStore) CompleteDelivery(context.Context, int64) error { return nil }
+func (s *handlerStore) FailDelivery(context.Context, int64, time.Time, string, bool) error {
+	return nil
+}
+
+func allowAllURL(context.Context, *url.URL) error { return nil }
+
+func handlerRequest(method, path, body string, withPrincipal bool) *http.Request {
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	if withPrincipal {
+		request = request.WithContext(auth.ContextWithPrincipal(request.Context(), auth.Principal{KeyID: 99, Role: auth.RoleAdmin}))
+	}
+	return request
+}
+
+func TestHandlerCreatesListsGetsAndDeletesEndpoints(t *testing.T) {
+	store := &handlerStore{deliveries: []Delivery{{ID: 4, EndpointID: 1, EventType: EventRecordCreated, Status: "pending"}}}
+	handler := NewHandler(store, allowAllURL)
+
+	create := httptest.NewRecorder()
+	handler.ServeHTTP(create, handlerRequest(http.MethodPost, "/webhooks",
+		`{"name":"Billing","url":"https://example.com/hooks","event_types":["record.created"]}`, true))
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body = %s", create.Code, create.Body.String())
+	}
+	if create.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", create.Header().Get("Cache-Control"))
+	}
+	var created EndpointWithSecret
+	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if created.ID != 1 || created.Name != "Billing" || created.URL != "https://example.com/hooks" || !created.Active || created.Secret == "" {
+		t.Fatalf("created endpoint = %+v, want populated endpoint with a secret", created)
+	}
+	if store.created.CreatedByKeyID == nil || *store.created.CreatedByKeyID != 99 {
+		t.Fatalf("created_by_key_id = %v, want 99", store.created.CreatedByKeyID)
+	}
+	if store.createdSecret != created.Secret {
+		t.Fatalf("stored secret = %q, want response secret", store.createdSecret)
+	}
+
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, handlerRequest(http.MethodGet, "/webhooks", "", true))
+	if list.Code != http.StatusOK {
+		t.Fatalf("list status = %d, body = %s", list.Code, list.Body.String())
+	}
+	var listed struct {
+		Webhooks []Endpoint `json:"webhooks"`
+	}
+	if err := json.Unmarshal(list.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("decode list response: %v", err)
+	}
+	if len(listed.Webhooks) != 1 || listed.Webhooks[0].ID != 1 {
+		t.Fatalf("listed endpoints = %+v, want endpoint 1", listed.Webhooks)
+	}
+
+	get := httptest.NewRecorder()
+	handler.ServeHTTP(get, handlerRequest(http.MethodGet, "/webhooks/1", "", true))
+	if get.Code != http.StatusOK {
+		t.Fatalf("get status = %d, body = %s", get.Code, get.Body.String())
+	}
+
+	deliveries := httptest.NewRecorder()
+	handler.ServeHTTP(deliveries, handlerRequest(http.MethodGet, "/webhooks/1/deliveries?limit=2", "", true))
+	if deliveries.Code != http.StatusOK {
+		t.Fatalf("deliveries status = %d, body = %s", deliveries.Code, deliveries.Body.String())
+	}
+	var listedDeliveries struct {
+		Deliveries []Delivery `json:"deliveries"`
+	}
+	if err := json.Unmarshal(deliveries.Body.Bytes(), &listedDeliveries); err != nil {
+		t.Fatalf("decode deliveries response: %v", err)
+	}
+	if len(listedDeliveries.Deliveries) != 1 || listedDeliveries.Deliveries[0].ID != 4 {
+		t.Fatalf("listed deliveries = %+v, want delivery 4", listedDeliveries.Deliveries)
+	}
+
+	deleted := httptest.NewRecorder()
+	handler.ServeHTTP(deleted, handlerRequest(http.MethodDelete, "/webhooks/1", "", true))
+	if deleted.Code != http.StatusOK {
+		t.Fatalf("delete status = %d, body = %s", deleted.Code, deleted.Body.String())
+	}
+	var disabled Endpoint
+	if err := json.Unmarshal(deleted.Body.Bytes(), &disabled); err != nil {
+		t.Fatalf("decode delete response: %v", err)
+	}
+	if disabled.Active {
+		t.Fatalf("deleted endpoint = %+v, want inactive", disabled)
+	}
+}
+
+func TestHandlerRejectsInvalidWebhookRequests(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		principal  bool
+		validator  URLValidator
+		wantStatus int
+		wantCode   string
+		wantAllow  string
+	}{
+		{name: "invalid json", method: http.MethodPost, path: "/webhooks", body: "{", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_json"},
+		{name: "unknown field", method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"],"extra":1}`, principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_json"},
+		{name: "missing name", method: http.MethodPost, path: "/webhooks", body: `{"url":"https://example.com","event_types":["record.created"]}`, principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook"},
+		{name: "unsupported event", method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.deleted"]}`, principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_event_type"},
+		{name: "blocked url", method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"]}`, principal: true, validator: func(context.Context, *url.URL) error { return ErrBlockedDestination }, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook_url"},
+		{name: "missing principal", method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"]}`, validator: allowAllURL, wantStatus: http.StatusUnauthorized, wantCode: "authentication_required"},
+		{name: "invalid id", method: http.MethodGet, path: "/webhooks/abc", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook_id"},
+		{name: "invalid limit", method: http.MethodGet, path: "/webhooks/1/deliveries?limit=0", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_limit"},
+		{name: "unknown query", method: http.MethodGet, path: "/webhooks/1/deliveries?foo=bar", principal: true, validator: allowAllURL, wantStatus: http.StatusBadRequest, wantCode: "invalid_query"},
+		{name: "method not allowed", method: http.MethodPut, path: "/webhooks", principal: true, validator: allowAllURL, wantStatus: http.StatusMethodNotAllowed, wantCode: "method_not_allowed", wantAllow: "GET, POST"},
+		{name: "malformed path", method: http.MethodGet, path: "/webhooks/1/unknown", principal: true, validator: allowAllURL, wantStatus: http.StatusNotFound, wantCode: "not_found"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := &handlerStore{}
+			handler := NewHandler(store, test.validator)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, handlerRequest(test.method, test.path, test.body, test.principal))
+			if recorder.Code != test.wantStatus {
+				t.Fatalf("status = %d, body = %s, want %d", recorder.Code, recorder.Body.String(), test.wantStatus)
+			}
+			var response struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode error response: %v", err)
+			}
+			if response.Error.Code != test.wantCode {
+				t.Fatalf("error code = %q, want %q", response.Error.Code, test.wantCode)
+			}
+			if test.wantAllow != "" && recorder.Header().Get("Allow") != test.wantAllow {
+				t.Fatalf("Allow = %q, want %q", recorder.Header().Get("Allow"), test.wantAllow)
+			}
+		})
+	}
+}
+
+func TestHandlerMapsStoreFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		store      *handlerStore
+		method     string
+		path       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "create unavailable", store: &handlerStore{createErr: ErrUnavailable}, method: http.MethodPost, path: "/webhooks", body: `{"name":"Billing","url":"https://example.com","event_types":["record.created"]}`, wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
+		{name: "list unavailable", store: &handlerStore{listErr: ErrUnavailable}, method: http.MethodGet, path: "/webhooks", wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
+		{name: "get missing", store: &handlerStore{getErr: ErrNotFound}, method: http.MethodGet, path: "/webhooks/1", wantStatus: http.StatusNotFound, wantCode: "webhook_not_found"},
+		{name: "delete missing", store: &handlerStore{deleteErr: ErrNotFound}, method: http.MethodDelete, path: "/webhooks/1", wantStatus: http.StatusNotFound, wantCode: "webhook_not_found"},
+		{name: "deliveries unavailable", store: &handlerStore{deliveriesErr: ErrUnavailable}, method: http.MethodGet, path: "/webhooks/1/deliveries", wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handler := NewHandler(test.store, allowAllURL)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, handlerRequest(test.method, test.path, test.body, true))
+			if recorder.Code != test.wantStatus {
+				t.Fatalf("status = %d, body = %s, want %d", recorder.Code, recorder.Body.String(), test.wantStatus)
+			}
+			var response struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode error response: %v", err)
+			}
+			if response.Error.Code != test.wantCode {
+				t.Fatalf("error code = %q, want %q", response.Error.Code, test.wantCode)
+			}
+		})
+	}
+}

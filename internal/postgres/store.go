@@ -47,6 +47,9 @@ func (s *Store) Create(ctx context.Context, name, email string) (records.Record,
 	if err := insertAuditEvent(ctx, tx, audit.Event{ActorKeyID: actorID, Action: "record.created", ResourceType: "record", ResourceID: &record.ID}); err != nil {
 		return records.Record{}, fmt.Errorf("%w: audit record creation: %v", records.ErrUnavailable, err)
 	}
+	if err := enqueueRecordCreatedDeliveries(ctx, tx, record); err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 	}

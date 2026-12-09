@@ -20,6 +20,7 @@ import (
 	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/postgres"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/webhooks"
 )
 
 func contractPool(t *testing.T) *pgxpool.Pool {
@@ -88,7 +89,7 @@ func TestAPIRouteContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create contract reader: %v", err)
 	}
-	handler := routes(keyStore, recordStore, pool, newJSONLogger(io.Discard), nil, nil)
+	handler := routes(keyStore, recordStore, postgres.NewWebhookStore(pool), pool, newJSONLogger(io.Discard), nil, nil)
 	seenRequestIDs := make(map[string]bool)
 	request := func(method, path, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -154,8 +155,11 @@ func TestAPIRouteContract(t *testing.T) {
 	assertError(request(http.MethodGet, "/api-keys", "", ""), http.StatusUnauthorized, "authentication_required")
 	assertError(request(http.MethodGet, "/roles", "", ""), http.StatusUnauthorized, "authentication_required")
 	assertError(request(http.MethodGet, "/audit-logs", "", ""), http.StatusUnauthorized, "authentication_required")
+	assertError(request(http.MethodGet, "/webhooks", "", ""), http.StatusUnauthorized, "authentication_required")
 	assertError(request(http.MethodGet, "/audit-logs", readerToken, ""), http.StatusForbidden, "permission_denied")
 	assertError(request(http.MethodGet, "/audit-logs", writerToken, ""), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodGet, "/webhooks", readerToken, ""), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodGet, "/webhooks", writerToken, ""), http.StatusForbidden, "permission_denied")
 
 	roles := request(http.MethodGet, "/roles", adminToken, "")
 	if roles.Code != http.StatusOK {
@@ -180,6 +184,15 @@ func TestAPIRouteContract(t *testing.T) {
 		t.Errorf("PUT /api-keys Allow = %q, want GET, POST", apiKeyMethod.Header().Get("Allow"))
 	}
 	assertError(request(http.MethodPost, "/api-keys", writerToken, `{"name":"denied","role":"reader"}`), http.StatusForbidden, "permission_denied")
+
+	webhookResponse := request(http.MethodPost, "/webhooks", adminToken, `{"name":"contract-webhook","url":"https://8.8.8.8/hooks","event_types":["record.created"]}`)
+	if webhookResponse.Code != http.StatusCreated || webhookResponse.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST /webhooks = %d Cache-Control=%q, want 201 no-store", webhookResponse.Code, webhookResponse.Header().Get("Cache-Control"))
+	}
+	var webhookEndpoint webhooks.EndpointWithSecret
+	if err := json.Unmarshal(webhookResponse.Body.Bytes(), &webhookEndpoint); err != nil || webhookEndpoint.ID < 1 || webhookEndpoint.Secret == "" {
+		t.Fatalf("POST /webhooks response invalid: err=%v", err)
+	}
 
 	recordBody := `{"name":"Contract Record","email":"contract@example.test"}`
 	createdResponse := request(http.MethodPost, "/records", writerToken, recordBody)
@@ -238,6 +251,58 @@ func TestAPIRouteContract(t *testing.T) {
 	assertError(recordMethod, http.StatusMethodNotAllowed, "method_not_allowed")
 	if recordMethod.Header().Get("Allow") != "GET, POST" {
 		t.Errorf("PUT /records Allow = %q, want GET, POST", recordMethod.Header().Get("Allow"))
+	}
+
+	webhookList := request(http.MethodGet, "/webhooks", adminToken, "")
+	if webhookList.Code != http.StatusOK {
+		t.Fatalf("GET /webhooks = %d, want 200", webhookList.Code)
+	}
+	var webhookPage struct {
+		Webhooks []webhooks.Endpoint `json:"webhooks"`
+	}
+	if err := json.Unmarshal(webhookList.Body.Bytes(), &webhookPage); err != nil || len(webhookPage.Webhooks) != 1 || webhookPage.Webhooks[0].ID != webhookEndpoint.ID {
+		t.Fatalf("GET /webhooks response invalid: err=%v page=%+v", err, webhookPage)
+	}
+	webhookGet := request(http.MethodGet, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
+	if webhookGet.Code != http.StatusOK {
+		t.Fatalf("GET /webhooks/{id} = %d, want 200", webhookGet.Code)
+	}
+	deliveriesResponse := request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=1", webhookEndpoint.ID), adminToken, "")
+	if deliveriesResponse.Code != http.StatusOK {
+		t.Fatalf("GET /webhooks/{id}/deliveries = %d, want 200", deliveriesResponse.Code)
+	}
+	var deliveryPage struct {
+		Deliveries []webhooks.Delivery `json:"deliveries"`
+	}
+	if err := json.Unmarshal(deliveriesResponse.Body.Bytes(), &deliveryPage); err != nil || len(deliveryPage.Deliveries) != 1 || deliveryPage.Deliveries[0].Status != "pending" {
+		t.Fatalf("GET /webhooks/{id}/deliveries response invalid: err=%v page=%+v", err, deliveryPage)
+	}
+	webhookDeleted := request(http.MethodDelete, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
+	if webhookDeleted.Code != http.StatusOK || !strings.Contains(webhookDeleted.Body.String(), `"active":false`) {
+		t.Fatalf("DELETE /webhooks/{id} = %d body=%s, want inactive endpoint", webhookDeleted.Code, webhookDeleted.Body.String())
+	}
+	deliveriesAfterDelete := request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=10", webhookEndpoint.ID), adminToken, "")
+	var deletedDeliveries struct {
+		Deliveries []webhooks.Delivery `json:"deliveries"`
+	}
+	if err := json.Unmarshal(deliveriesAfterDelete.Body.Bytes(), &deletedDeliveries); err != nil || len(deletedDeliveries.Deliveries) != 2 {
+		t.Fatalf("GET /webhooks/{id}/deliveries after delete invalid: err=%v page=%+v", err, deletedDeliveries)
+	}
+	for _, delivery := range deletedDeliveries.Deliveries {
+		if delivery.Status != "failed" {
+			t.Fatalf("delivery after endpoint deletion = %+v, want failed", delivery)
+		}
+	}
+	assertError(request(http.MethodGet, "/webhooks/999999999", adminToken, ""), http.StatusNotFound, "webhook_not_found")
+	assertError(request(http.MethodGet, "/webhooks/bad-id", adminToken, ""), http.StatusBadRequest, "invalid_webhook_id")
+	assertError(request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=0", webhookEndpoint.ID), adminToken, ""), http.StatusBadRequest, "invalid_limit")
+	assertError(request(http.MethodPost, "/webhooks", adminToken, `{"name":"blocked","url":"http://127.0.0.1/hooks","event_types":["record.created"]}`), http.StatusBadRequest, "invalid_webhook_url")
+	assertError(request(http.MethodPost, "/webhooks", adminToken, `{"name":"bad","url":"https://8.8.8.8/hooks","event_types":["record.deleted"]}`), http.StatusBadRequest, "invalid_event_type")
+	assertError(request(http.MethodPost, "/webhooks", adminToken, "{"), http.StatusBadRequest, "invalid_json")
+	webhookMethod := request(http.MethodPut, "/webhooks", adminToken, "")
+	assertError(webhookMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if webhookMethod.Header().Get("Allow") != "GET, POST" {
+		t.Errorf("PUT /webhooks Allow = %q, want GET, POST", webhookMethod.Header().Get("Allow"))
 	}
 
 	createKey := request(http.MethodPost, "/api-keys", adminToken, `{"name":"contract-managed","role":"reader"}`)

@@ -358,7 +358,7 @@ func RequiredPermission(method, path string) (Permission, bool) {
 		return PermissionRecordsRead, true
 	case strings.HasPrefix(path, "/records/"):
 		return PermissionRecordsRead, true
-	case path == "/api-keys" || strings.HasPrefix(path, "/api-keys/") || path == "/roles" || path == "/audit-logs":
+	case path == "/api-keys" || strings.HasPrefix(path, "/api-keys/") || path == "/roles" || path == "/audit-logs" || path == "/webhooks" || strings.HasPrefix(path, "/webhooks/"):
 		return PermissionKeysManage, true
 	default:
 		return "", false

@@ -606,6 +606,242 @@ paths:
                 error:
                   code: audit_unavailable
                   message: audit log is temporarily unavailable
+  /webhooks:
+    get:
+      operationId: listWebhooks
+      summary: List webhook endpoints
+      description: Requires keys:manage. Returns active and inactive endpoints; signing secrets are never returned.
+      responses:
+        '200':
+          description: Webhook endpoints ordered by ID.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpointList'
+              example:
+                webhooks:
+                  - id: 7
+                    name: Billing
+                    url: https://example.com/hooks/billing
+                    event_types: [record.created]
+                    active: true
+                    created_at: '2026-01-01T12:00:00Z'
+                    created_by_key_id: 3
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: storage_unavailable
+                  message: webhook storage is temporarily unavailable
+    post:
+      operationId: createWebhook
+      summary: Create a webhook endpoint
+      description: |
+        Requires keys:manage. The URL must target a public HTTP or HTTPS address;
+        loopback, private, link-local, and other non-public destinations are rejected.
+        The signing secret is returned once and is never included in later responses.
+        Deliveries are signed with HMAC-SHA256 over the timestamp and body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookEndpointInput'
+            example:
+              name: Billing
+              url: https://example.com/hooks/billing
+              event_types: [record.created]
+      responses:
+        '201':
+          description: Webhook endpoint created. The signing secret is returned once.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              description: Secrets must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpointProvisioned'
+              example:
+                id: 7
+                name: Billing
+                url: https://example.com/hooks/billing
+                event_types: [record.created]
+                active: true
+                created_at: '2026-01-01T12:00:00Z'
+                created_by_key_id: 3
+                secret: whsec_example
+        '400':
+          description: Invalid JSON, endpoint fields, event type, or destination URL.
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: storage_unavailable
+                  message: webhook storage is temporarily unavailable
+  /webhooks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Positive webhook endpoint ID.
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+    get:
+      operationId: getWebhook
+      summary: Retrieve a webhook endpoint
+      description: Requires keys:manage. Signing secrets are never returned.
+      responses:
+        '200':
+          description: Webhook endpoint metadata.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpoint'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      operationId: deleteWebhook
+      summary: Deactivate a webhook endpoint
+      description: Requires keys:manage. Deactivation stops future deliveries and marks pending or in-flight deliveries as failed. Delivery history is retained.
+      responses:
+        '200':
+          description: The deactivated endpoint.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpoint'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /webhooks/{id}/deliveries:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Positive webhook endpoint ID.
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+    get:
+      operationId: listWebhookDeliveries
+      summary: List webhook deliveries
+      description: Requires keys:manage. Deliveries are returned newest first. Failed deliveries include a bounded error summary.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of deliveries to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: A page of deliveries, newest first.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookDeliveryList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   securitySchemes:
     bearerAuth:
@@ -893,10 +1129,10 @@ components:
           format: int64
         action:
           type: string
-          description: Currently record.created, api_key.created, api_key.rotated, api_key.role_changed, api_key.revoked, or authentication.attempt.
+          description: Currently record.created, api_key.created, api_key.rotated, api_key.role_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.deleted, or authentication.attempt.
         resource_type:
           type: string
-          enum: [record, api_key, authentication]
+          enum: [record, api_key, authentication, webhook_endpoint]
         resource_id:
           type: integer
           format: int64
@@ -922,6 +1158,128 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AuditEvent'
+    WebhookEventType:
+      type: string
+      enum: [record.created]
+    WebhookEndpointInput:
+      type: object
+      additionalProperties: false
+      required: [name, url, event_types]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Public HTTP or HTTPS destination. Loopback, private, link-local, and other non-public addresses are rejected.
+        event_types:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/WebhookEventType'
+    WebhookEndpointFields:
+      type: object
+      required: [id, name, url, event_types, active, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        url:
+          type: string
+          format: uri
+        event_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/WebhookEventType'
+        active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        created_by_key_id:
+          type: integer
+          format: int64
+    WebhookEndpoint:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/WebhookEndpointFields'
+      unevaluatedProperties: false
+    WebhookEndpointProvisioned:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/WebhookEndpointFields'
+        - type: object
+          required: [secret]
+          properties:
+            secret:
+              type: string
+              description: HMAC signing secret, returned once only.
+      unevaluatedProperties: false
+    WebhookEndpointList:
+      type: object
+      additionalProperties: false
+      required: [webhooks]
+      properties:
+        webhooks:
+          type: array
+          items:
+            $ref: '#/components/schemas/WebhookEndpoint'
+    WebhookDeliveryStatus:
+      type: string
+      enum: [pending, delivering, succeeded, failed]
+    WebhookDelivery:
+      type: object
+      additionalProperties: false
+      required: [id, endpoint_id, event_id, event_type, status, attempts, next_attempt_at, created_at, updated_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+        endpoint_id:
+          type: integer
+          format: int64
+          minimum: 1
+        event_id:
+          type: string
+        event_type:
+          $ref: '#/components/schemas/WebhookEventType'
+        status:
+          $ref: '#/components/schemas/WebhookDeliveryStatus'
+        attempts:
+          type: integer
+          minimum: 0
+        next_attempt_at:
+          type: string
+          format: date-time
+        last_error:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        delivered_at:
+          type: [string, 'null']
+          format: date-time
+    WebhookDeliveryList:
+      type: object
+      additionalProperties: false
+      required: [deliveries]
+      properties:
+        deliveries:
+          type: array
+          items:
+            $ref: '#/components/schemas/WebhookDelivery'
     Readiness:
       type: object
       additionalProperties: false

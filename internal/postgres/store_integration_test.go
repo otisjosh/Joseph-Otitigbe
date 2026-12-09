@@ -66,6 +66,15 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if !hasPaginationIndex {
 		t.Fatal("records pagination index is missing")
 	}
+	var hasWebhookEndpoints, hasWebhookDeliveries bool
+	if err := pool.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'atlas_webhook_endpoints'),
+		EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'atlas_webhook_deliveries')`).Scan(&hasWebhookEndpoints, &hasWebhookDeliveries); err != nil {
+		t.Fatalf("inspect webhook tables: %v", err)
+	}
+	if !hasWebhookEndpoints || !hasWebhookDeliveries {
+		t.Fatalf("webhook tables present = endpoints:%t deliveries:%t, want both true", hasWebhookEndpoints, hasWebhookDeliveries)
+	}
 }
 
 func TestRepositoryPersistsRetrievesAndEnforcesUniqueEmail(t *testing.T) {

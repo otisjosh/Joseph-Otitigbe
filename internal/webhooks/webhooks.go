@@ -1,0 +1,215 @@
+package webhooks
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	EventRecordCreated = "record.created"
+
+	DefaultDeliveryLimit = 50
+	MaxDeliveryLimit     = 200
+	MaxEventTypes        = 20
+	MaxNameLength        = 100
+	MaxURLLength         = 2048
+	MaxAttempts          = 5
+
+	HeaderEvent     = "X-Atlas-Event"
+	HeaderDelivery  = "X-Atlas-Delivery"
+	HeaderTimestamp = "X-Atlas-Timestamp"
+	HeaderSignature = "X-Atlas-Signature"
+	UserAgent       = "Atlas-Webhooks/1.0"
+)
+
+var (
+	ErrInvalidEndpoint  = errors.New("invalid webhook endpoint")
+	ErrInvalidEventType = errors.New("unsupported webhook event type")
+	ErrNotFound         = errors.New("webhook endpoint not found")
+	ErrUnavailable      = errors.New("webhook storage unavailable")
+)
+
+var supportedEventTypes = map[string]struct{}{
+	EventRecordCreated: {},
+}
+
+type Endpoint struct {
+	ID             int64     `json:"id"`
+	Name           string    `json:"name"`
+	URL            string    `json:"url"`
+	EventTypes     []string  `json:"event_types"`
+	Active         bool      `json:"active"`
+	CreatedAt      time.Time `json:"created_at"`
+	CreatedByKeyID *int64    `json:"created_by_key_id,omitempty"`
+}
+
+type EndpointWithSecret struct {
+	Endpoint
+	Secret string `json:"secret"`
+}
+
+type Delivery struct {
+	ID            int64      `json:"id"`
+	EndpointID    int64      `json:"endpoint_id"`
+	EventID       string     `json:"event_id"`
+	EventType     string     `json:"event_type"`
+	Status        string     `json:"status"`
+	Attempts      int        `json:"attempts"`
+	NextAttemptAt time.Time  `json:"next_attempt_at"`
+	LastError     *string    `json:"last_error"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	DeliveredAt   *time.Time `json:"delivered_at"`
+}
+
+type DeliveryJob struct {
+	Delivery
+	URL     string
+	Secret  string
+	Payload []byte
+}
+
+type Event struct {
+	ID        string    `json:"id"`
+	Type      string    `json:"type"`
+	CreatedAt time.Time `json:"created_at"`
+	Data      any       `json:"data"`
+}
+
+type RecordCreatedData struct {
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Store interface {
+	CreateEndpoint(ctx context.Context, endpoint Endpoint, secret string) (Endpoint, error)
+	ListEndpoints(ctx context.Context) ([]Endpoint, error)
+	GetEndpoint(ctx context.Context, id int64) (Endpoint, error)
+	DeleteEndpoint(ctx context.Context, id int64, actorID *int64) (Endpoint, error)
+	ListDeliveries(ctx context.Context, endpointID int64, limit int) ([]Delivery, error)
+	ClaimDeliveries(ctx context.Context, limit int) ([]DeliveryJob, error)
+	CompleteDelivery(ctx context.Context, id int64) error
+	FailDelivery(ctx context.Context, id int64, nextAttempt time.Time, lastError string, final bool) error
+}
+
+type URLValidator func(context.Context, *url.URL) error
+
+func IsSupportedEventType(eventType string) bool {
+	_, ok := supportedEventTypes[eventType]
+	return ok
+}
+
+func SupportedEventTypes() []string {
+	return []string{EventRecordCreated}
+}
+
+func ValidateEndpointInput(name, rawURL string, eventTypes []string) (string, *url.URL, []string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > MaxNameLength {
+		return "", nil, nil, ErrInvalidEndpoint
+	}
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" || len(rawURL) > MaxURLLength {
+		return "", nil, nil, ErrInvalidEndpoint
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
+		return "", nil, nil, ErrInvalidEndpoint
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", nil, nil, ErrInvalidEndpoint
+	}
+	if parsed.Hostname() == "" {
+		return "", nil, nil, ErrInvalidEndpoint
+	}
+	if len(eventTypes) == 0 || len(eventTypes) > MaxEventTypes {
+		return "", nil, nil, ErrInvalidEventType
+	}
+	seen := make(map[string]bool, len(eventTypes))
+	normalized := make([]string, 0, len(eventTypes))
+	for _, eventType := range eventTypes {
+		eventType = strings.TrimSpace(eventType)
+		if !IsSupportedEventType(eventType) {
+			return "", nil, nil, ErrInvalidEventType
+		}
+		if seen[eventType] {
+			continue
+		}
+		seen[eventType] = true
+		normalized = append(normalized, eventType)
+	}
+	if len(normalized) == 0 {
+		return "", nil, nil, ErrInvalidEventType
+	}
+	return name, parsed, normalized, nil
+}
+
+func NewEventID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func GenerateSecret() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
+}
+
+func Sign(secret string, timestamp time.Time, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = fmt.Fprintf(mac, "%d.", timestamp.Unix())
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func RetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := 10 * time.Second << (attempt - 1)
+	if delay > time.Hour || delay <= 0 {
+		return time.Hour
+	}
+	return delay
+}
+
+func NewRecordCreatedEvent(recordID int64, name, email string, createdAt time.Time) (Event, []byte, error) {
+	eventID, err := NewEventID()
+	if err != nil {
+		return Event{}, nil, err
+	}
+	event := Event{
+		ID:        eventID,
+		Type:      EventRecordCreated,
+		CreatedAt: time.Now().UTC(),
+		Data: RecordCreatedData{
+			ID:        recordID,
+			Name:      name,
+			Email:     email,
+			CreatedAt: createdAt.UTC(),
+		},
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return Event{}, nil, err
+	}
+	return event, payload, nil
+}
