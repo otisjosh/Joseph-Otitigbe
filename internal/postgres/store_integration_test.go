@@ -98,6 +98,16 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if !hasWebhookEndpoints || !hasWebhookDeliveries {
 		t.Fatalf("webhook tables present = endpoints:%t deliveries:%t, want both true", hasWebhookEndpoints, hasWebhookDeliveries)
 	}
+	var hasWebhookUpdatedAt bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'atlas_webhook_endpoints' AND column_name = 'updated_at'
+	)`).Scan(&hasWebhookUpdatedAt); err != nil {
+		t.Fatalf("inspect webhook updated_at column: %v", err)
+	}
+	if !hasWebhookUpdatedAt {
+		t.Fatal("webhook endpoint updated_at column is missing")
+	}
 }
 
 func TestRepositoryPersistsRetrievesAndEnforcesUniqueEmail(t *testing.T) {

@@ -58,7 +58,15 @@ type Endpoint struct {
 	EventTypes     []string  `json:"event_types"`
 	Active         bool      `json:"active"`
 	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 	CreatedByKeyID *int64    `json:"created_by_key_id,omitempty"`
+}
+
+type EndpointUpdate struct {
+	Name       *string
+	URL        *string
+	EventTypes []string
+	Active     *bool
 }
 
 type EndpointWithSecret struct {
@@ -106,6 +114,7 @@ type Store interface {
 	CreateEndpoint(ctx context.Context, endpoint Endpoint, secret string) (Endpoint, error)
 	ListEndpoints(ctx context.Context) ([]Endpoint, error)
 	GetEndpoint(ctx context.Context, id int64) (Endpoint, error)
+	UpdateEndpoint(ctx context.Context, id int64, update EndpointUpdate, actorID *int64) (Endpoint, error)
 	DeleteEndpoint(ctx context.Context, id int64, actorID *int64) (Endpoint, error)
 	ListDeliveries(ctx context.Context, endpointID int64, limit int) ([]Delivery, error)
 	ReplayDelivery(ctx context.Context, endpointID, deliveryID int64) (Delivery, error)
@@ -126,33 +135,89 @@ func SupportedEventTypes() []string {
 }
 
 func ValidateEndpointInput(name, rawURL string, eventTypes []string) (string, *url.URL, []string, error) {
+	name, err := ValidateEndpointName(name)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	parsed, err := ValidateEndpointURL(rawURL)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	normalized, err := NormalizeEventTypes(eventTypes)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return name, parsed, normalized, nil
+}
+
+func ValidateEndpointUpdate(update EndpointUpdate) (EndpointUpdate, *url.URL, error) {
+	if update.Name == nil && update.URL == nil && update.EventTypes == nil && update.Active == nil {
+		return EndpointUpdate{}, nil, ErrInvalidEndpoint
+	}
+	validated := EndpointUpdate{Active: update.Active}
+	if update.Name != nil {
+		name, err := ValidateEndpointName(*update.Name)
+		if err != nil {
+			return EndpointUpdate{}, nil, err
+		}
+		validated.Name = &name
+	}
+	var target *url.URL
+	if update.URL != nil {
+		parsed, err := ValidateEndpointURL(*update.URL)
+		if err != nil {
+			return EndpointUpdate{}, nil, err
+		}
+		normalized := parsed.String()
+		validated.URL = &normalized
+		target = parsed
+	}
+	if update.EventTypes != nil {
+		normalized, err := NormalizeEventTypes(update.EventTypes)
+		if err != nil {
+			return EndpointUpdate{}, nil, err
+		}
+		validated.EventTypes = normalized
+	}
+	return validated, target, nil
+}
+
+func ValidateEndpointName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || utf8.RuneCountInString(name) > MaxNameLength {
-		return "", nil, nil, ErrInvalidEndpoint
+		return "", ErrInvalidEndpoint
 	}
+	return name, nil
+}
+
+func ValidateEndpointURL(rawURL string) (*url.URL, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" || len(rawURL) > MaxURLLength {
-		return "", nil, nil, ErrInvalidEndpoint
+		return nil, ErrInvalidEndpoint
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
-		return "", nil, nil, ErrInvalidEndpoint
+		return nil, ErrInvalidEndpoint
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", nil, nil, ErrInvalidEndpoint
+		return nil, ErrInvalidEndpoint
 	}
 	if parsed.Hostname() == "" {
-		return "", nil, nil, ErrInvalidEndpoint
+		return nil, ErrInvalidEndpoint
 	}
+	return parsed, nil
+}
+
+func NormalizeEventTypes(eventTypes []string) ([]string, error) {
 	if len(eventTypes) == 0 || len(eventTypes) > MaxEventTypes {
-		return "", nil, nil, ErrInvalidEventType
+		return nil, ErrInvalidEventType
 	}
 	seen := make(map[string]bool, len(eventTypes))
 	normalized := make([]string, 0, len(eventTypes))
 	for _, eventType := range eventTypes {
 		eventType = strings.TrimSpace(eventType)
 		if !IsSupportedEventType(eventType) {
-			return "", nil, nil, ErrInvalidEventType
+			return nil, ErrInvalidEventType
 		}
 		if seen[eventType] {
 			continue
@@ -161,9 +226,9 @@ func ValidateEndpointInput(name, rawURL string, eventTypes []string) (string, *u
 		normalized = append(normalized, eventType)
 	}
 	if len(normalized) == 0 {
-		return "", nil, nil, ErrInvalidEventType
+		return nil, ErrInvalidEventType
 	}
-	return name, parsed, normalized, nil
+	return normalized, nil
 }
 
 func NewEventID() (string, error) {

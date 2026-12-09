@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,7 +34,7 @@ func (s *WebhookStore) CreateEndpoint(ctx context.Context, endpoint webhooks.End
 
 	const query = `INSERT INTO atlas_webhook_endpoints (name, url, secret, event_types, created_by_key_id)
 		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, name, url, event_types, active, created_at, created_by_key_id`
+		RETURNING id, name, url, event_types, active, created_at, updated_at, created_by_key_id`
 	created, err := scanEndpoint(tx.QueryRow(ctx, query, endpoint.Name, endpoint.URL, secret, endpoint.EventTypes, endpoint.CreatedByKeyID))
 	if err != nil {
 		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
@@ -55,7 +56,7 @@ func (s *WebhookStore) CreateEndpoint(ctx context.Context, endpoint webhooks.End
 }
 
 func (s *WebhookStore) ListEndpoints(ctx context.Context) ([]webhooks.Endpoint, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, name, url, event_types, active, created_at, created_by_key_id
+	rows, err := s.pool.Query(ctx, `SELECT id, name, url, event_types, active, created_at, updated_at, created_by_key_id
 		FROM atlas_webhook_endpoints ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
@@ -77,12 +78,74 @@ func (s *WebhookStore) ListEndpoints(ctx context.Context) ([]webhooks.Endpoint, 
 }
 
 func (s *WebhookStore) GetEndpoint(ctx context.Context, id int64) (webhooks.Endpoint, error) {
-	endpoint, err := scanEndpoint(s.pool.QueryRow(ctx, `SELECT id, name, url, event_types, active, created_at, created_by_key_id
+	endpoint, err := scanEndpoint(s.pool.QueryRow(ctx, `SELECT id, name, url, event_types, active, created_at, updated_at, created_by_key_id
 		FROM atlas_webhook_endpoints WHERE id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return webhooks.Endpoint{}, webhooks.ErrNotFound
 	}
 	if err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	return endpoint, nil
+}
+
+func (s *WebhookStore) UpdateEndpoint(ctx context.Context, id int64, update webhooks.EndpointUpdate, actorID *int64) (webhooks.Endpoint, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	args := []any{id}
+	sets := make([]string, 0, 5)
+	details := make(map[string]string)
+	if update.Name != nil {
+		args = append(args, *update.Name)
+		sets = append(sets, fmt.Sprintf("name = $%d", len(args)))
+		details["name_changed"] = "true"
+	}
+	if update.URL != nil {
+		args = append(args, *update.URL)
+		sets = append(sets, fmt.Sprintf("url = $%d", len(args)))
+		details["url_changed"] = "true"
+	}
+	if update.EventTypes != nil {
+		args = append(args, update.EventTypes)
+		sets = append(sets, fmt.Sprintf("event_types = $%d", len(args)))
+		details["event_types"] = strings.Join(update.EventTypes, ",")
+	}
+	if update.Active != nil {
+		args = append(args, *update.Active)
+		sets = append(sets, fmt.Sprintf("active = $%d", len(args)))
+		details["active"] = strconv.FormatBool(*update.Active)
+	}
+	sets = append(sets, "updated_at = now()")
+
+	query := `UPDATE atlas_webhook_endpoints SET ` + strings.Join(sets, ", ") + `
+		WHERE id = $1
+		RETURNING id, name, url, event_types, active, created_at, updated_at, created_by_key_id`
+	endpoint, err := scanEndpoint(tx.QueryRow(ctx, query, args...))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return webhooks.Endpoint{}, webhooks.ErrNotFound
+	}
+	if err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if update.Active != nil && !*update.Active {
+		if err := failPendingDeliveries(ctx, tx, id); err != nil {
+			return webhooks.Endpoint{}, fmt.Errorf("%w: disable pending deliveries: %v", webhooks.ErrUnavailable, err)
+		}
+	}
+	if err := insertAuditEvent(ctx, tx, audit.Event{
+		ActorKeyID:   actorID,
+		Action:       "webhook_endpoint.updated",
+		ResourceType: "webhook_endpoint",
+		ResourceID:   &endpoint.ID,
+		Details:      details,
+	}); err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: audit webhook endpoint update: %v", webhooks.ErrUnavailable, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
 	return endpoint, nil
@@ -96,17 +159,15 @@ func (s *WebhookStore) DeleteEndpoint(ctx context.Context, id int64, actorID *in
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	endpoint, err := scanEndpoint(tx.QueryRow(ctx, `UPDATE atlas_webhook_endpoints
-		SET active = false WHERE id = $1 AND active
-		RETURNING id, name, url, event_types, active, created_at, created_by_key_id`, id))
+		SET active = false, updated_at = now() WHERE id = $1 AND active
+		RETURNING id, name, url, event_types, active, created_at, updated_at, created_by_key_id`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return webhooks.Endpoint{}, webhooks.ErrNotFound
 	}
 	if err != nil {
 		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE atlas_webhook_deliveries
-		SET status = 'failed', last_error = 'endpoint disabled', updated_at = now()
-		WHERE endpoint_id = $1 AND status IN ('pending', 'delivering')`, id); err != nil {
+	if err := failPendingDeliveries(ctx, tx, id); err != nil {
 		return webhooks.Endpoint{}, fmt.Errorf("%w: disable pending deliveries: %v", webhooks.ErrUnavailable, err)
 	}
 	if err := insertAuditEvent(ctx, tx, audit.Event{
@@ -122,6 +183,13 @@ func (s *WebhookStore) DeleteEndpoint(ctx context.Context, id int64, actorID *in
 		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
 	return endpoint, nil
+}
+
+func failPendingDeliveries(ctx context.Context, tx pgx.Tx, endpointID int64) error {
+	_, err := tx.Exec(ctx, `UPDATE atlas_webhook_deliveries
+		SET status = 'failed', last_error = 'endpoint disabled', updated_at = now()
+		WHERE endpoint_id = $1 AND status IN ('pending', 'delivering')`, endpointID)
+	return err
 }
 
 func (s *WebhookStore) ListDeliveries(ctx context.Context, endpointID int64, limit int) ([]webhooks.Delivery, error) {
@@ -304,7 +372,7 @@ func enqueueRecordEventDeliveries(ctx context.Context, tx pgx.Tx, eventType stri
 func scanEndpoint(row rowScanner) (webhooks.Endpoint, error) {
 	var endpoint webhooks.Endpoint
 	var createdBy pgtype.Int8
-	err := row.Scan(&endpoint.ID, &endpoint.Name, &endpoint.URL, &endpoint.EventTypes, &endpoint.Active, &endpoint.CreatedAt, &createdBy)
+	err := row.Scan(&endpoint.ID, &endpoint.Name, &endpoint.URL, &endpoint.EventTypes, &endpoint.Active, &endpoint.CreatedAt, &endpoint.UpdatedAt, &createdBy)
 	if err != nil {
 		return webhooks.Endpoint{}, err
 	}
