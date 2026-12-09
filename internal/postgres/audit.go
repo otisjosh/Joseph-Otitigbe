@@ -65,11 +65,49 @@ func (s *AuditStore) RecordAuthentication(ctx context.Context, outcome, reason, 
 	})
 }
 
-func (s *AuditStore) ListEvents(ctx context.Context, limit int, beforeID int64) ([]audit.Event, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, occurred_at, actor_key_id, action, resource_type, resource_id, details, request_id, outcome
-FROM atlas_audit_events
-WHERE ($1::bigint = 0 OR id < $1)
-ORDER BY id DESC LIMIT $2`, beforeID, limit)
+func (s *AuditStore) ListEvents(ctx context.Context, options audit.ListOptions) ([]audit.Event, error) {
+	limit := options.Limit
+	if limit <= 0 {
+		limit = audit.DefaultPageSize
+	}
+	if limit > audit.MaxPageSize {
+		limit = audit.MaxPageSize
+	}
+	query := `SELECT id, occurred_at, actor_key_id, action, resource_type, resource_id, details, request_id, outcome
+FROM atlas_audit_events WHERE 1 = 1`
+	args := make([]any, 0, 8)
+	if options.BeforeID > 0 {
+		args = append(args, options.BeforeID)
+		query += fmt.Sprintf(" AND id < $%d", len(args))
+	}
+	if options.Action != "" {
+		args = append(args, options.Action)
+		query += fmt.Sprintf(" AND action = $%d", len(args))
+	}
+	if options.ResourceType != "" {
+		args = append(args, options.ResourceType)
+		query += fmt.Sprintf(" AND resource_type = $%d", len(args))
+	}
+	if options.ActorKeyID != nil {
+		args = append(args, *options.ActorKeyID)
+		query += fmt.Sprintf(" AND actor_key_id = $%d", len(args))
+	}
+	if options.Outcome != "" {
+		args = append(args, options.Outcome)
+		query += fmt.Sprintf(" AND outcome = $%d", len(args))
+	}
+	if options.Since != nil {
+		args = append(args, options.Since.UTC())
+		query += fmt.Sprintf(" AND occurred_at >= $%d", len(args))
+	}
+	if options.Until != nil {
+		args = append(args, options.Until.UTC())
+		query += fmt.Sprintf(" AND occurred_at <= $%d", len(args))
+	}
+	args = append(args, limit)
+	query += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d", len(args))
+
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

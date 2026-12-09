@@ -55,7 +55,7 @@ func TestAuthenticationAuditRecordsBoundedOutcomesWithoutSecrets(t *testing.T) {
 		t.Fatalf("statuses = success:%d missing:%d malformed:%d wrong:%d", success.Code, missing.Code, malformed.Code, wrong.Code)
 	}
 
-	events, err := NewAuditStore(pool).ListEvents(ctx, 500, 0)
+	events, err := NewAuditStore(pool).ListEvents(ctx, audit.ListOptions{Limit: 500})
 	if err != nil {
 		t.Fatalf("ListEvents(): %v", err)
 	}

@@ -30,7 +30,7 @@ func TestAuditEventsCaptureMutationsWithoutSecretsOrRecordContents(t *testing.T)
 	record,err:=NewStore(pool).Create(principalCtx,"Sensitive record name",email)
 	if err!=nil { t.Fatalf("create record: %v",err) }
 	store:=NewAuditStore(pool)
-	events,err:=store.ListEvents(ctx,500,0);if err!=nil{t.Fatalf("ListEvents(): %v",err)}
+	events,err:=store.ListEvents(ctx,audit.ListOptions{Limit:500});if err!=nil{t.Fatalf("ListEvents(): %v",err)}
 	want:=map[string]bool{"api_key.created":false,"api_key.role_changed":false,"api_key.revoked":false,"record.created":false}
 	for _,event:=range events {
 		if event.Action=="api_key.created"&&event.ResourceID!=nil&&*event.ResourceID==target.ID { want[event.Action]=event.ActorKeyID!=nil&&*event.ActorKeyID==admin.ID&&event.Details["role"]=="writer" }

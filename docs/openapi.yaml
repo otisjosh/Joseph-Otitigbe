@@ -625,6 +625,8 @@ paths:
         Requires keys:manage. Events are returned newest first by descending
         event ID. To fetch the next older page, pass before_id equal to the
         final event ID from the previous page; the cursor is exclusive.
+        Filters can be combined. since and until are inclusive RFC 3339
+        timestamps. Unknown or repeated query parameters are rejected.
         Authentication attempts are recorded as authentication.attempt events
         with a bounded per-identity sampling policy.
       parameters:
@@ -645,6 +647,56 @@ paths:
             type: integer
             format: int64
             minimum: 1
+        - name: action
+          in: query
+          required: false
+          description: Exact audit action, such as record.created or authentication.attempt.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: resource_type
+          in: query
+          required: false
+          description: Exact resource type.
+          schema:
+            type: string
+            enum:
+              - record
+              - api_key
+              - authentication
+              - webhook_endpoint
+        - name: actor_key_id
+          in: query
+          required: false
+          description: Positive API key ID that performed the action.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: outcome
+          in: query
+          required: false
+          description: Authentication outcome.
+          schema:
+            type: string
+            enum:
+              - success
+              - failure
+        - name: since
+          in: query
+          required: false
+          description: Inclusive lower bound for occurred_at.
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          required: false
+          description: Inclusive upper bound for occurred_at.
+          schema:
+            type: string
+            format: date-time
       responses:
         '200':
           description: A page of events, newest first.
@@ -673,7 +725,7 @@ paths:
                     request_id: 0123456789abcdef0123456789abcdef
                     outcome: failure
         '400':
-          description: Invalid limit or cursor.
+          description: Invalid pagination, filter, or time range.
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
