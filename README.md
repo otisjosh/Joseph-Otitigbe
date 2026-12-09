@@ -4,7 +4,7 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 
 ## Prerequisites
 
-- Go 1.26.10 or newer.
+- Go 1.26.11 or newer.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - A PostgreSQL database role authorized to create Atlas tables, indexes, and migration metadata.
 
@@ -37,9 +37,9 @@ Use `sslmode=disable` only for trusted local PostgreSQL. Require TLS for deploye
 
 ## Database migrations
 
-Atlas applies its pending forward migrations transactionally during startup. A PostgreSQL advisory transaction lock serializes concurrent startup migration attempts, and applied versions are recorded in `atlas_schema_migrations`. The `provision-key` command uses the same startup path. The database role must be allowed to create the migration table, application tables, indexes, and constraints. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files. Migration 8 adds nullable `expires_at` metadata; existing rows get `NULL` and remain valid. It never runs down migrations or automatically drops or rewrites existing tables. There is no separate migration command.
+Atlas applies its pending forward migrations transactionally during startup. A PostgreSQL advisory transaction lock serializes concurrent startup migration attempts, and applied versions are recorded in `atlas_schema_migrations`. The `provision-key` command uses the same startup path. The database role must be allowed to create the migration table, application tables, indexes, and constraints. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files. Migration 8 adds nullable `expires_at` metadata. Migration 9 adds nullable `request_id` and `outcome` metadata for authentication events and extends `resource_type` with `authentication`; existing rows get `NULL` for the new columns and remain valid. It never runs down migrations or automatically drops or rewrites existing tables. There is no separate migration command.
 
-Before upgrading a deployment, take and verify a database backup. Test the new image against a staging database or a restored copy first. Allow a single instance to complete startup migrations before routing traffic if the deployment process needs a controlled rollout. Keep a restorable backup available; schema downgrade is not automated. The supplied migration 8 down SQL drops `expires_at` and therefore discards every configured expiry. Rolling back to application code that ignores expiry could make previously expired keys valid again. Do not run the down migration as routine rollback; coordinate a reviewed database restore or explicit policy decision before downgrading.
+Before upgrading a deployment, take and verify a database backup. Test the new image against a staging database or a restored copy first. Allow a single instance to complete startup migrations before routing traffic if the deployment process needs a controlled rollout. Keep a restorable backup available; schema downgrade is not automated. The supplied migration 8 down SQL drops `expires_at` and therefore discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. Rolling back to application code that ignores expiry could make previously expired keys valid again. Do not run the down migrations as routine rollback; coordinate a reviewed database restore or explicit policy decision before downgrading.
 
 ## Run Atlas locally
 
@@ -109,11 +109,12 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 - `GET /healthz` is a public liveness probe and does not query PostgreSQL.
 - `GET /readyz` is a public readiness probe with a two-second PostgreSQL ping timeout.
 - Every request receives a generated `X-Request-ID` response header.
+- `GET /records` supports case-insensitive search and filters, ascending or descending creation-time order, and opaque cursor pagination.
 - Structured JSON logs include method, route template, status, duration, and request ID. Logs exclude raw paths, query strings, headers, request bodies, credentials, API keys, and record fields.
 
 All routes except the two public probes require a bearer API key. Reader keys retrieve records; writer keys retrieve and create records; admins manage API keys, built-in roles, and audit logs. Permissions are predefined. The last active administrator cannot be revoked or downgraded. Admins can rotate keys with `POST /api-keys/{id}/rotate`; rotation atomically creates a new one-time credential and revokes its source key. The role and expiry are inherited unless explicitly replaced, and an expiry is never silently removed.
 
-Successful record creation and API-key creation, rotation, role changes, and revocations are recorded transactionally in the audit table. Audit events omit API keys, hashes, record names, and emails. Reads and failed authentication attempts are not currently recorded.
+Successful record creation and API-key creation, rotation, role changes, and revocations are recorded transactionally in the audit table. Authentication attempts are also recorded as `authentication.attempt` events with an outcome, request ID, and bounded reason; successful events carry the key ID, while failures omit it. To keep failed-authentication floods from creating unbounded audit work, Atlas samples authentication events in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never persisted. Audit events omit API keys, hashes, record names, emails, and source addresses. Individual record reads are not recorded.
 
 ## Administrator recovery
 
@@ -157,7 +158,7 @@ go vet ./...
 
 ## Security notes
 
-API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expiry means the key does not expire, including existing keys. Expiry is enforced during authentication and expired keys are rejected before protected handlers. Rotation creates the replacement and revokes its source in one audited database transaction. The replacement keeps the source role and expiry unless an explicit role or future expiry is supplied; omitted or null expiry never clears a configured expiry. The last active administrator cannot be rotated to a non-admin role. Store the returned secret securely because it is shown only once. The HTTP server does not terminate TLS; deploy it behind a trusted HTTPS endpoint. Store database credentials and one-time API keys using approved secret-management tools. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.
+API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expiry means the key does not expire, including existing keys. Expiry is enforced during authentication and expired keys are rejected before protected handlers. Rotation creates the replacement and revokes its source in one audited database transaction. The replacement keeps the source role and expiry unless an explicit role or future expiry is supplied; omitted or null expiry never clears a configured expiry. The last active administrator cannot be rotated to a non-admin role. Store the returned secret securely because it is shown only once. The HTTP server does not terminate TLS; deploy it behind a trusted HTTPS endpoint. Store database credentials and one-time API keys using approved secret-management tools. Authentication audit writes fail closed: if the audit insert cannot be committed, Atlas returns `503 authentication_unavailable` instead of serving the request. Per-identity sampling bounds audit writes during credential-stuffing attempts, and the sampling table is in memory per Atlas process. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.
 
 
 ## Supply-chain security checks
@@ -167,11 +168,11 @@ Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 1
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.
 
-GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.10-alpine@sha256:a2012b4a1d1f9f7e9f44e0d39b805a901e856b1dd80b4e6ee4338db547050308`, pinned to its multi-architecture index digest. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
+GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab`, pinned to its multi-architecture index digest. The Go 1.26.11 patch release includes the fix for GO-2026-6859 in `net/http`; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
 
 ### Run scans locally
 
-Use Go 1.26.10 or newer and Docker to match CI. Install the same pinned scanner versions, then run:
+Use Go 1.26.11 or newer and Docker to match CI. Install the same pinned scanner versions, then run:
 
 ```sh
 go install golang.org/x/vuln/cmd/govulncheck@v1.1.4

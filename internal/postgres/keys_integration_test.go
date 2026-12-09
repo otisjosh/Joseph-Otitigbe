@@ -154,7 +154,7 @@ func TestKeyStoreDatabaseFailuresAreReturned(t *testing.T) {
 // TestLastAdministratorCannotBeRevokedOrDowngraded verifies the guard and confirms
 // that both operations remain available while another active admin exists.
 
-func isolatedAuthPool(t *testing.T) *pgxpool.Pool {
+func isolatedPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
@@ -202,7 +202,7 @@ func isolatedAuthPool(t *testing.T) *pgxpool.Pool {
 }
 
 func TestLastAdministratorCannotBeRevokedOrDowngraded(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	manager := auth.NewKeyManager(NewKeyStore(pool))
@@ -244,7 +244,7 @@ func TestLastAdministratorCannotBeRevokedOrDowngraded(t *testing.T) {
 // Concurrent removals serialize on the PostgreSQL advisory lock so only one
 // of two administrators can be removed when the other would be the last.
 func TestConcurrentAdministratorRemovalsCannotLockOutAllAdmins(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	manager := auth.NewKeyManager(NewKeyStore(pool))

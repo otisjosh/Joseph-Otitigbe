@@ -34,7 +34,7 @@ func installRejectAuditTrigger(t *testing.T, pool *pgxpool.Pool) {
 }
 
 func TestAuditWriteFailureRollsBackRecordAndAPIKeyChanges(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	manager := auth.NewKeyManager(NewKeyStore(pool))

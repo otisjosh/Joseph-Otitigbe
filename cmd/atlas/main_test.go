@@ -150,7 +150,7 @@ type failingPinger struct{}
 func (failingPinger) Ping(context.Context) error { return errors.New("database URL contains password") }
 
 func TestRoutesKeepHealthLightweightAndReadyzSafe(t *testing.T) {
-	handler := routes(postgres.NewKeyStore(nil), postgres.NewStore(nil), failingPinger{}, newJSONLogger(io.Discard))
+	handler := routes(postgres.NewKeyStore(nil), postgres.NewStore(nil), failingPinger{}, newJSONLogger(io.Discard), nil, nil)
 	health := httptest.NewRecorder()
 	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if health.Code != http.StatusOK || health.Body.Len() != 0 {

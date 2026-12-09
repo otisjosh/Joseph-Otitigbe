@@ -15,7 +15,7 @@ import (
 )
 
 func TestAuditEventsCaptureMutationsWithoutSecretsOrRecordContents(t *testing.T) {
-	pool:=isolatedAuthPool(t)
+	pool:=isolatedPool(t)
 	ctx,cancel:=context.WithTimeout(context.Background(),15*time.Second); defer cancel()
 	manager:=auth.NewKeyManager(NewKeyStore(pool))
 	admin,adminToken,err:=manager.Create(ctx,fmt.Sprintf("audit-admin-%d",time.Now().UnixNano()),auth.RoleAdmin,nil)

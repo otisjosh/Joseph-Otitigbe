@@ -11,23 +11,30 @@ import (
 const (
 	DefaultPageSize = 100
 	MaxPageSize     = 500
+
+	ActionAuthenticationAttempt = "authentication.attempt"
+	ResourceTypeAuthentication  = "authentication"
+	OutcomeSuccess              = "success"
+	OutcomeFailure              = "failure"
 )
 
 type Event struct {
-	ID int64 `json:"id"`
-	OccurredAt time.Time `json:"occurred_at"`
-	ActorKeyID *int64 `json:"actor_key_id,omitempty"`
-	Action string `json:"action"`
-	ResourceType string `json:"resource_type"`
-	ResourceID *int64 `json:"resource_id,omitempty"`
-	Details map[string]string `json:"details"`
+	ID           int64             `json:"id"`
+	OccurredAt   time.Time         `json:"occurred_at"`
+	ActorKeyID   *int64            `json:"actor_key_id,omitempty"`
+	Action       string            `json:"action"`
+	ResourceType string            `json:"resource_type"`
+	ResourceID   *int64            `json:"resource_id,omitempty"`
+	Details      map[string]string `json:"details"`
+	RequestID    string            `json:"request_id,omitempty"`
+	Outcome      string            `json:"outcome,omitempty"`
 }
 
 type Store interface {
 	ListEvents(context.Context, int, int64) ([]Event, error)
 }
 
-type Handler struct { store Store }
+type Handler struct{ store Store }
 
 func NewHandler(store Store) http.Handler { return &Handler{store: store} }
 
@@ -60,7 +67,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "audit_unavailable", "audit log is temporarily unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, struct { Events []Event `json:"events"` }{Events: events})
+	writeJSON(w, http.StatusOK, struct {
+		Events []Event `json:"events"`
+	}{Events: events})
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {

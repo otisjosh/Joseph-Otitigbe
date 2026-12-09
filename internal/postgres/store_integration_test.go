@@ -44,8 +44,27 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM atlas_schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migration versions: %v", err)
 	}
-	if count != 8 {
-		t.Fatalf("applied migration count = %d, want 8", count)
+	if count != len(migrations) {
+		t.Fatalf("applied migration count = %d, want %d", count, len(migrations))
+	}
+	var hasRequestID, hasOutcome bool
+	if err := pool.QueryRow(ctx, `SELECT
+			EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'atlas_audit_events' AND column_name = 'request_id'),
+			EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'atlas_audit_events' AND column_name = 'outcome')`).Scan(&hasRequestID, &hasOutcome); err != nil {
+		t.Fatalf("inspect audit metadata columns: %v", err)
+	}
+	if !hasRequestID || !hasOutcome {
+		t.Fatalf("audit metadata columns present = request_id:%t outcome:%t, want both true", hasRequestID, hasOutcome)
+	}
+	var hasPaginationIndex bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname = 'atlas_records_created_at_id_idx'
+	)`).Scan(&hasPaginationIndex); err != nil {
+		t.Fatalf("inspect records pagination index: %v", err)
+	}
+	if !hasPaginationIndex {
+		t.Fatal("records pagination index is missing")
 	}
 }
 
@@ -94,6 +113,10 @@ func TestDatabaseAndMigrationFailuresAreReturned(t *testing.T) {
 	_, err = NewStore(pool).Get(ctx, 1)
 	if !errors.Is(err, records.ErrUnavailable) {
 		t.Fatalf("Get() error = %v, want records.ErrUnavailable", err)
+	}
+	_, err = NewStore(pool).List(ctx, records.ListOptions{})
+	if !errors.Is(err, records.ErrUnavailable) {
+		t.Fatalf("List() error = %v, want records.ErrUnavailable", err)
 	}
 }
 

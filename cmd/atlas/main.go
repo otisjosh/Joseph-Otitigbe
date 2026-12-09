@@ -22,8 +22,8 @@ import (
 	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/observability"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/postgres"
-	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/ratelimit"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
 )
 
 func newJSONLogger(output io.Writer) *slog.Logger {
@@ -92,7 +92,7 @@ func openDatabaseURL(ctx context.Context, databaseURL string) (*postgres.KeyStor
 	return postgres.NewKeyStore(pool), postgres.NewStore(pool), pool, nil
 }
 
-func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, pinger observability.Pinger, logger *slog.Logger, limiters ...*ratelimit.Limiter) http.Handler {
+func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor) http.Handler {
 	mux := http.NewServeMux()
 	recordHandler := records.NewHandler(recordStore)
 	keyHandler := auth.NewKeyHandler(auth.NewKeyManager(keyStore))
@@ -105,13 +105,18 @@ func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, pinger obs
 	mux.Handle("/api-keys/", keyHandler)
 	mux.Handle("/roles", keyHandler)
 	mux.Handle("/audit-logs", auditHandler)
-	var limiter *ratelimit.Limiter
-	if len(limiters) > 0 {
-		limiter = limiters[0]
-	}
-	var handler http.Handler = auth.Middleware(keyStore, mux)
-	if limiter != nil {
+	var handler http.Handler
+	switch {
+	case limiter != nil && auditor != nil:
+		handler = auth.MiddlewareWithLimiterAndAuditor(keyStore, mux, limiter, auditor)
+	case limiter != nil:
 		handler = auth.MiddlewareWithLimiter(keyStore, mux, limiter)
+	case auditor != nil:
+		handler = auth.MiddlewareWithAuditor(keyStore, mux, auditor)
+	default:
+		handler = auth.Middleware(keyStore, mux)
+	}
+	if limiter != nil {
 		handler = limiter.Middleware(handler)
 	}
 	return observability.RequestLogging(logger, handler)
@@ -149,7 +154,8 @@ func runServer() error {
 	}
 
 	logger := newJSONLogger(os.Stderr)
-	server := newServer(addr, routes(keyStore, recordStore, closer, logger, limiter))
+	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
+	server := newServer(addr, routes(keyStore, recordStore, closer, logger, limiter, auditor))
 	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
