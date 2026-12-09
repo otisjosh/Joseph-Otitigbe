@@ -86,7 +86,7 @@ func TestAPIKeyPersistenceRolesAndRevocation(t *testing.T) {
 		t.Fatalf("TouchKey() error = %v", err)
 	}
 
-	listed, err := manager.List(ctx)
+	listed, err := manager.List(ctx, auth.KeyListFilter{})
 	if err != nil {
 		t.Fatalf("List() error = %v", err)
 	}

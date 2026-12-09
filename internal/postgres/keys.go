@@ -146,8 +146,31 @@ func (s *KeyStore) TouchKey(ctx context.Context, id int64) error {
 	return nil
 }
 
-func (s *KeyStore) ListKeys(ctx context.Context) ([]auth.KeyMetadata, error) {
-	rows, err := s.pool.Query(ctx, "SELECT "+keyMetadataColumns+" FROM atlas_api_keys ORDER BY id")
+func (s *KeyStore) ListKeys(ctx context.Context, filter auth.KeyListFilter) ([]auth.KeyMetadata, error) {
+	if filter.Limit <= 0 {
+		filter.Limit = auth.DefaultKeyListLimit
+	}
+	if filter.Limit > auth.MaxKeyListLimit {
+		filter.Limit = auth.MaxKeyListLimit
+	}
+	if filter.Status == "" {
+		filter.Status = auth.KeyStatusAll
+	}
+	var role *string
+	if filter.Role != nil {
+		value := string(*filter.Role)
+		role = &value
+	}
+	const query = `SELECT ` + keyMetadataColumns + ` FROM atlas_api_keys
+		WHERE ($1::text IS NULL OR role_name = $1)
+		AND ($2 = 'all'
+			OR ($2 = 'active' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > clock_timestamp()))
+			OR ($2 = 'revoked' AND revoked_at IS NOT NULL)
+			OR ($2 = 'expired' AND revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= clock_timestamp()))
+		AND ($3 = 0 OR id > $3)
+		ORDER BY id
+		LIMIT $4`
+	rows, err := s.pool.Query(ctx, query, role, filter.Status, filter.AfterID, filter.Limit)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", auth.ErrKeyStorageUnavailable, err)
 	}

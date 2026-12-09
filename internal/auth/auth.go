@@ -36,6 +36,7 @@ var (
 	ErrInvalidKey            = errors.New("invalid API key")
 	ErrKeyNotFound           = errors.New("API key not found")
 	ErrInvalidRole           = errors.New("invalid role")
+	ErrInvalidKeyStatus      = errors.New("invalid API key status")
 	ErrInvalidKeyName        = errors.New("invalid API key name")
 	ErrInvalidExpiry         = errors.New("API key expiry must be in the future")
 	ErrKeyStorageUnavailable = errors.New("API key storage unavailable")
@@ -44,6 +45,32 @@ var (
 )
 
 const apiKeyPrefix = "atlas_"
+
+const (
+	KeyStatusAll     = "all"
+	KeyStatusActive  = "active"
+	KeyStatusRevoked = "revoked"
+	KeyStatusExpired = "expired"
+
+	DefaultKeyListLimit = 100
+	MaxKeyListLimit     = 500
+)
+
+type KeyListFilter struct {
+	Role    *Role
+	Status  string
+	AfterID int64
+	Limit   int
+}
+
+func ValidKeyStatus(status string) bool {
+	switch status {
+	case "", KeyStatusAll, KeyStatusActive, KeyStatusRevoked, KeyStatusExpired:
+		return true
+	default:
+		return false
+	}
+}
 
 type RoleInfo struct {
 	Name        Role         `json:"name"`
@@ -88,7 +115,7 @@ type KeyStore interface {
 	CreateKey(ctx context.Context, name string, role Role, publicID string, hash []byte, createdBy *int64) (KeyMetadata, error)
 	LookupKey(ctx context.Context, publicID string) (Credential, error)
 	TouchKey(ctx context.Context, id int64) error
-	ListKeys(ctx context.Context) ([]KeyMetadata, error)
+	ListKeys(ctx context.Context, filter KeyListFilter) ([]KeyMetadata, error)
 	RevokeKey(ctx context.Context, id int64, actor *int64) (KeyMetadata, error)
 	ChangeKeyRole(ctx context.Context, id int64, role Role, actor *int64) (KeyMetadata, error)
 	ListRoles(ctx context.Context) ([]RoleInfo, error)
@@ -189,8 +216,23 @@ func (m *KeyManager) Rotate(ctx context.Context, id int64, role *Role, expiresAt
 	return metadata, token, nil
 }
 
-func (m *KeyManager) List(ctx context.Context) ([]KeyMetadata, error) {
-	return m.store.ListKeys(ctx)
+func (m *KeyManager) List(ctx context.Context, filter KeyListFilter) ([]KeyMetadata, error) {
+	if filter.Role != nil && !ValidRole(*filter.Role) {
+		return nil, ErrInvalidRole
+	}
+	if !ValidKeyStatus(filter.Status) {
+		return nil, ErrInvalidKeyStatus
+	}
+	if filter.Status == "" {
+		filter.Status = KeyStatusAll
+	}
+	if filter.Limit <= 0 {
+		filter.Limit = DefaultKeyListLimit
+	}
+	if filter.Limit > MaxKeyListLimit {
+		filter.Limit = MaxKeyListLimit
+	}
+	return m.store.ListKeys(ctx, filter)
 }
 
 func (m *KeyManager) Revoke(ctx context.Context, id int64, actor *int64) (KeyMetadata, error) {
