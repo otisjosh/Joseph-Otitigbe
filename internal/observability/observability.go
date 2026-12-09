@@ -89,11 +89,18 @@ func newRequestID() (string, error) {
 
 func routeTemplate(path string) string {
 	switch path {
-	case "/healthz", "/readyz", "/records", "/api-keys", "/roles", "/audit-logs":
+	case "/healthz", "/readyz", "/records", "/api-keys", "/roles", "/audit-logs", "/webhooks":
 		return path
 	}
 	if strings.HasPrefix(path, "/records/") {
 		return "/records/{id}"
+	}
+	if strings.HasPrefix(path, "/webhooks/") {
+		suffix := strings.TrimPrefix(path, "/webhooks/")
+		if strings.HasSuffix(suffix, "/deliveries") {
+			return "/webhooks/{id}/deliveries"
+		}
+		return "/webhooks/{id}"
 	}
 	if strings.HasPrefix(path, "/api-keys/") {
 		suffix := strings.TrimPrefix(path, "/api-keys/")

@@ -128,6 +128,70 @@ curl -i -X POST "${ATLAS_BASE_URL}/api-keys/11/rotate" \
 The `201` response contains the replacement `api_key` exactly once and sets `Cache-Control: no-store`. Rotation revokes the source and creates the replacement in one PostgreSQL transaction. You may explicitly provide a new role or a future `expires_at`; an omitted or `null` expiry preserves the source expiry, so rotation never silently removes an existing expiry. A `null` source expiry remains non-expiring. Missing, revoked, expired, or invalid source keys return `404 api_key_not_found`. The last active admin cannot rotate to a non-admin role. Successful rotations are recorded as `api_key.rotated` with old/replacement database IDs and safe role/expiry metadata, never a secret or hash.
 The placeholder is illustrative; Atlas returns the actual key only once. Capture it in an approved secret manager. Key list, creation, rotation, role-change, and revocation responses include `expires_at` as an RFC 3339 UTC timestamp or `null`. Expired keys receive the same `401 invalid_api_key` response as other invalid credentials and never reach protected handlers. An expiry equal to the current instant is expired. The last active administrator key cannot be revoked or downgraded; those operations return `409 last_admin_required`.
 
+## Webhooks
+
+Webhook endpoint management requires `keys:manage`. Atlas currently emits `record.created` after a record creation transaction commits. The transactional outbox means a committed record always has its matching delivery row; if the outbox insert fails, the record creation fails.
+
+Register an endpoint:
+
+```sh
+curl -i -X POST "${ATLAS_BASE_URL}/webhooks" \
+  -H "Authorization: Bearer ${ATLAS_API_KEY}" \
+  -H "Content-Type: application/json" \
+  --data '{"name":"billing","url":"https://example.com/hooks/atlas","event_types":["record.created"]}'
+```
+
+The `201` response includes safe endpoint metadata and the signing `secret` exactly once. It sets `Cache-Control: no-store`. Store the secret in an approved secret manager. Atlas retains the secret in PostgreSQL so it can sign deliveries; restrict database access accordingly.
+
+```json
+{
+  "id": 7,
+  "name": "billing",
+  "url": "https://example.com/hooks/atlas",
+  "event_types": ["record.created"],
+  "active": true,
+  "created_at": "2026-01-01T12:00:00Z",
+  "created_by_key_id": 3,
+  "secret": "<returned-once-value>"
+}
+```
+
+- `GET /webhooks` lists active and inactive endpoints; it never returns secrets.
+- `GET /webhooks/{id}` returns one endpoint.
+- `DELETE /webhooks/{id}` deactivates an endpoint. Pending and in-flight deliveries are marked `failed`, and delivery history is retained.
+- `GET /webhooks/{id}/deliveries?limit=50` lists deliveries newest first. The limit is 1–200.
+
+Webhook destinations must be public HTTP or HTTPS URLs. Atlas rejects loopback, private, link-local, multicast, carrier-grade NAT, and other non-public addresses at registration and again while dialing. Redirects are not followed, so a redirect response is a delivery failure.
+
+Deliveries are `POST` requests with a JSON body:
+
+```json
+{
+  "id": "0123456789abcdef0123456789abcdef",
+  "type": "record.created",
+  "created_at": "2026-01-01T12:00:00Z",
+  "data": {
+    "id": 42,
+    "name": "Ada Lovelace",
+    "email": "ada@example.com",
+    "created_at": "2026-01-01T12:00:00Z"
+  }
+}
+```
+
+Each request includes:
+
+| Header | Meaning |
+|---|---|
+| `X-Atlas-Event` | Event type, currently `record.created`. |
+| `X-Atlas-Delivery` | Delivery ID. |
+| `X-Atlas-Timestamp` | Unix timestamp in seconds used for signing. |
+| `X-Atlas-Signature` | `sha256=` followed by the hex HMAC-SHA256 of `timestamp + "." + raw_body`. |
+
+Verify the signature with the endpoint secret before trusting the payload. Reject stale timestamps to limit replay. Retries can repeat a delivery, so use `X-Atlas-Delivery` as an idempotency key.
+
+A delivery succeeds on any `2xx` response. `408`, `429`, and `5xx` responses are retried with exponential backoff; other `4xx` responses and redirects are permanent failures. Atlas makes at most five attempts, with delays of 10s, 20s, 40s, and 80s. A delivery left `delivering` for five minutes is reclaimed and retried. Delivery rows move through `pending`, `delivering`, `succeeded`, or `failed`.
+
 ## Audit logs and pagination
 
 `GET /audit-logs` requires `keys:manage` and returns up to 500 events, newest first. The default `limit` is 100. `before_id` is an exclusive cursor: pass the final event ID from the previous page to request older events.
@@ -164,7 +228,7 @@ A successful response has an `events` array:
 }
 ```
 
-An empty page is returned as `{"events":[]}`. Events record successful record creation and API-key creation, rotation, role changes, and revocation. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, and source addresses. Individual record reads are not recorded.
+An empty page is returned as `{"events":[]}`. Events record successful record creation and API-key creation, rotation, role changes, and revocation. Webhook endpoint creation and deactivation are recorded as `webhook_endpoint.created` and `webhook_endpoint.deleted` with safe event-type metadata, never the destination URL or signing secret. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
 
 ## Rate limits and overload
 

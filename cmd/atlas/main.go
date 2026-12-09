@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/otisjosh/Joseph-Otitigbe/internal/postgres"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/ratelimit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/webhooks"
 )
 
 func newJSONLogger(output io.Writer) *slog.Logger {
@@ -92,11 +94,12 @@ func openDatabaseURL(ctx context.Context, databaseURL string) (*postgres.KeyStor
 	return postgres.NewKeyStore(pool), postgres.NewStore(pool), pool, nil
 }
 
-func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor) http.Handler {
+func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookStore *postgres.WebhookStore, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor) http.Handler {
 	mux := http.NewServeMux()
 	recordHandler := records.NewHandler(recordStore)
 	keyHandler := auth.NewKeyHandler(auth.NewKeyManager(keyStore))
 	auditHandler := audit.NewHandler(keyStore.AuditStore())
+	webhookHandler := webhooks.NewHandler(webhookStore, nil)
 	mux.Handle("/healthz", recordHandler)
 	mux.Handle("/readyz", observability.NewReadinessHandler(pinger, 2*time.Second))
 	mux.Handle("/records", recordHandler)
@@ -105,6 +108,8 @@ func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, pinger obs
 	mux.Handle("/api-keys/", keyHandler)
 	mux.Handle("/roles", keyHandler)
 	mux.Handle("/audit-logs", auditHandler)
+	mux.Handle("/webhooks", webhookHandler)
+	mux.Handle("/webhooks/", webhookHandler)
 	var handler http.Handler
 	switch {
 	case limiter != nil && auditor != nil:
@@ -155,12 +160,30 @@ func runServer() error {
 
 	logger := newJSONLogger(os.Stderr)
 	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
-	server := newServer(addr, routes(keyStore, recordStore, closer, logger, limiter, auditor))
+	webhookStore := postgres.NewWebhookStore(closer)
+	server := newServer(addr, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor))
 	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return serveHTTP(shutdownCtx, server, listener, closer.Close, logger)
+	worker := webhooks.NewWorker(webhookStore, logger, nil)
+	workerCtx, cancelWorker := context.WithCancel(shutdownCtx)
+	var workerGroup sync.WaitGroup
+	workerGroup.Add(1)
+	go func() {
+		defer workerGroup.Done()
+		worker.Run(workerCtx)
+	}()
+	stopWorker := func() {
+		cancelWorker()
+		workerGroup.Wait()
+	}
+	defer stopWorker()
+
+	return serveHTTP(shutdownCtx, server, listener, func() {
+		stopWorker()
+		closer.Close()
+	}, logger)
 }
 
 func serveHTTP(ctx context.Context, server *http.Server, listener net.Listener, closeDatabase func(), logger *slog.Logger) error {
