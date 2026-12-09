@@ -179,6 +179,48 @@ func TestAPIRouteContract(t *testing.T) {
 	if err := json.Unmarshal(keyList.Body.Bytes(), &listed); err != nil || len(listed) < 3 {
 		t.Fatalf("GET /api-keys returned invalid metadata array: err=%v", err)
 	}
+	decodeKeys := func(res *httptest.ResponseRecorder) []auth.KeyMetadata {
+		t.Helper()
+		var keys []auth.KeyMetadata
+		if err := json.Unmarshal(res.Body.Bytes(), &keys); err != nil {
+			t.Fatalf("decode API key list: %v", err)
+		}
+		return keys
+	}
+	adminFiltered := request(http.MethodGet, "/api-keys?role=admin", adminToken, "")
+	if adminFiltered.Code != http.StatusOK {
+		t.Fatalf("GET /api-keys?role=admin = %d", adminFiltered.Code)
+	}
+	adminKeys := decodeKeys(adminFiltered)
+	if len(adminKeys) != 1 || adminKeys[0].ID != admin.ID || adminKeys[0].Role != auth.RoleAdmin {
+		t.Fatalf("admin filter = %+v, want only admin %d", adminKeys, admin.ID)
+	}
+	readerFiltered := request(http.MethodGet, "/api-keys?role=reader", adminToken, "")
+	if readerFiltered.Code != http.StatusOK {
+		t.Fatalf("GET /api-keys?role=reader = %d", readerFiltered.Code)
+	}
+	for _, key := range decodeKeys(readerFiltered) {
+		if key.Role != auth.RoleReader {
+			t.Fatalf("reader filter returned role %q", key.Role)
+		}
+	}
+	limitedKeys := request(http.MethodGet, "/api-keys?limit=1", adminToken, "")
+	if limitedKeys.Code != http.StatusOK || len(decodeKeys(limitedKeys)) != 1 {
+		t.Fatalf("GET /api-keys?limit=1 = %d %s", limitedKeys.Code, limitedKeys.Body)
+	}
+	cursorKeys := request(http.MethodGet, fmt.Sprintf("/api-keys?after_id=%d&limit=1", admin.ID), adminToken, "")
+	if cursorKeys.Code != http.StatusOK {
+		t.Fatalf("GET /api-keys cursor = %d", cursorKeys.Code)
+	}
+	cursorPage := decodeKeys(cursorKeys)
+	if len(cursorPage) != 1 || cursorPage[0].ID <= admin.ID {
+		t.Fatalf("cursor page = %+v, want one key after %d", cursorPage, admin.ID)
+	}
+	assertError(request(http.MethodGet, "/api-keys?role=owner", adminToken, ""), http.StatusBadRequest, "invalid_role")
+	assertError(request(http.MethodGet, "/api-keys?status=pending", adminToken, ""), http.StatusBadRequest, "invalid_status")
+	assertError(request(http.MethodGet, "/api-keys?limit=0", adminToken, ""), http.StatusBadRequest, "invalid_limit")
+	assertError(request(http.MethodGet, "/api-keys?after_id=01", adminToken, ""), http.StatusBadRequest, "invalid_after_id")
+	assertError(request(http.MethodGet, "/api-keys?unknown=1", adminToken, ""), http.StatusBadRequest, "invalid_query")
 	apiKeyMethod := request(http.MethodPut, "/api-keys", adminToken, "")
 	assertError(apiKeyMethod, http.StatusMethodNotAllowed, "method_not_allowed")
 	if apiKeyMethod.Header().Get("Allow") != "GET, POST" {
@@ -391,6 +433,31 @@ func TestAPIRouteContract(t *testing.T) {
 	deleted := request(http.MethodDelete, fmt.Sprintf("/api-keys/%d", provisioned.ID), adminToken, "")
 	if deleted.Code != http.StatusOK || !strings.Contains(deleted.Body.String(), `"revoked_at"`) {
 		t.Fatalf("DELETE /api-keys/{id} = %d", deleted.Code)
+	}
+	revokedKeys := request(http.MethodGet, "/api-keys?status=revoked", adminToken, "")
+	if revokedKeys.Code != http.StatusOK {
+		t.Fatalf("GET /api-keys?status=revoked = %d", revokedKeys.Code)
+	}
+	foundRevoked := false
+	for _, key := range decodeKeys(revokedKeys) {
+		if key.RevokedAt == nil {
+			t.Fatalf("revoked filter returned active key %d", key.ID)
+		}
+		if key.ID == provisioned.ID {
+			foundRevoked = true
+		}
+	}
+	if !foundRevoked {
+		t.Fatalf("revoked filter omitted provisioned key %d", provisioned.ID)
+	}
+	activeKeys := request(http.MethodGet, "/api-keys?status=active", adminToken, "")
+	if activeKeys.Code != http.StatusOK {
+		t.Fatalf("GET /api-keys?status=active = %d", activeKeys.Code)
+	}
+	for _, key := range decodeKeys(activeKeys) {
+		if key.ID == provisioned.ID || key.RevokedAt != nil {
+			t.Fatalf("active filter returned revoked key %d", key.ID)
+		}
 	}
 	assertError(request(http.MethodGet, "/records/1", provisioned.APIKey, ""), http.StatusUnauthorized, "invalid_api_key")
 

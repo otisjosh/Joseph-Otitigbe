@@ -332,7 +332,36 @@ paths:
     get:
       operationId: listAPIKeys
       summary: List API key metadata
-      description: Requires keys:manage. Key secrets and stored hashes are never returned.
+      description: Requires keys:manage. Key secrets and stored hashes are never returned. Results are ordered by database ID ascending; use the last returned ID as the next after_id cursor.
+      parameters:
+        - name: role
+          in: query
+          description: Filter by built-in role.
+          schema:
+            type: string
+            enum: [reader, writer, admin]
+        - name: status
+          in: query
+          description: Filter by lifecycle state. active means not revoked and not expired; expired means not revoked but past expires_at.
+          schema:
+            type: string
+            enum: [all, active, revoked, expired]
+            default: all
+        - name: after_id
+          in: query
+          description: Return keys with a database ID greater than this value.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: limit
+          in: query
+          description: Maximum number of keys to return.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
       responses:
         '200':
           description: Key metadata, including revoked keys.

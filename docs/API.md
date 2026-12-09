@@ -108,7 +108,7 @@ Delete a record with `DELETE /records/{id}` (requires `records:write`). Success 
 
 All key and role-management endpoints require `keys:manage`.
 
-- `GET /api-keys` lists safe metadata, including revoked keys. It never returns API keys or stored hashes.
+- `GET /api-keys` lists safe metadata, including revoked keys. It never returns API keys or stored hashes. Optional query parameters filter by `role` (`reader`, `writer`, or `admin`) and `status` (`active`, `revoked`, `expired`, or `all`). Results are ordered by ID ascending; `after_id` returns later keys and `limit` caps the page at 1–500 entries, defaulting to 100. Use the last returned `id` as the next `after_id`.
 - `POST /api-keys` provisions a key from `{"name":"reporting job","role":"reader"}`. An optional `expires_at` accepts an RFC 3339 timestamp; Atlas normalizes it to UTC and requires it to be strictly in the future. Omit it or send `null` for a non-expiring key. Omitted expiry preserves compatibility with existing clients and existing NULL-expiry keys remain valid. The `201` response includes metadata and `api_key` once. It sets `Cache-Control: no-store` and `Pragma: no-cache`.
 - `POST /api-keys/{id}/rotate` atomically creates a replacement and revokes the active, non-expired source key. The new secret is returned once with `201` and no-store headers.
 - `PATCH /api-keys/{id}/role` changes an active key's role with `{"role":"writer"}`.
@@ -270,7 +270,7 @@ Source addresses come only from the TCP connection's `RemoteAddr`. Atlas does no
 
 | Status | Meaning | Common codes |
 |---|---|---|
-| `400` | Invalid JSON, fields, IDs, pagination, filters, or time range | `invalid_json`, `invalid_record`, `invalid_record_id`, `invalid_api_key_id`, `invalid_webhook_id`, `invalid_delivery_id`, `invalid_limit`, `invalid_before_id`, `invalid_action`, `invalid_resource_type`, `invalid_actor_key_id`, `invalid_outcome`, `invalid_since`, `invalid_until`, `invalid_time_range`, `invalid_query`, `invalid_role` |
+| `400` | Invalid JSON, fields, IDs, pagination, filters, or time range | `invalid_json`, `invalid_record`, `invalid_record_id`, `invalid_api_key_id`, `invalid_webhook_id`, `invalid_delivery_id`, `invalid_limit`, `invalid_before_id`, `invalid_action`, `invalid_resource_type`, `invalid_actor_key_id`, `invalid_outcome`, `invalid_since`, `invalid_until`, `invalid_time_range`, `invalid_query`, `invalid_status`, `invalid_after_id`, `invalid_role` |
 | `401` | Missing, malformed, incorrect, revoked, or expired API key | `authentication_required`, `invalid_api_key` |
 | `403` | Valid key lacks the required permission | `permission_denied` |
 | `404` | Record, active API key, webhook endpoint, or delivery does not exist | `not_found`, `api_key_not_found`, `webhook_not_found`, `delivery_not_found` |

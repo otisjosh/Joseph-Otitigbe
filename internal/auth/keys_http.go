@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -47,7 +49,17 @@ func (h *KeyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *KeyHandler) listKeys(w http.ResponseWriter, r *http.Request) {
-	keys, err := h.manager.List(r.Context())
+	filter, err := parseKeyListFilter(r.URL.Query())
+	if err != nil {
+		var queryErr *keyListQueryError
+		if errors.As(err, &queryErr) {
+			writeError(w, http.StatusBadRequest, queryErr.code, queryErr.message)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to list API keys")
+		return
+	}
+	keys, err := h.manager.List(r.Context(), filter)
 	if err != nil {
 		writeManagerError(w, err, "unable to list API keys")
 		return
@@ -55,13 +67,62 @@ func (h *KeyHandler) listKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, keys)
 }
 
+type keyListQueryError struct {
+	code    string
+	message string
+}
+
+func (e *keyListQueryError) Error() string { return e.message }
+
+func parseKeyListFilter(values url.Values) (KeyListFilter, error) {
+	filter := KeyListFilter{Status: KeyStatusAll, Limit: DefaultKeyListLimit}
+	for key, entries := range values {
+		switch key {
+		case "role", "status", "after_id", "limit":
+			if len(entries) != 1 {
+				return KeyListFilter{}, &keyListQueryError{code: "invalid_query", message: "query parameters may only be specified once"}
+			}
+		default:
+			return KeyListFilter{}, &keyListQueryError{code: "invalid_query", message: "unknown query parameter"}
+		}
+	}
+	if raw := values.Get("role"); raw != "" {
+		role := Role(raw)
+		if !ValidRole(role) {
+			return KeyListFilter{}, &keyListQueryError{code: "invalid_role", message: "role must be reader, writer, or admin"}
+		}
+		filter.Role = &role
+	}
+	if raw := values.Get("status"); raw != "" {
+		if !ValidKeyStatus(raw) {
+			return KeyListFilter{}, &keyListQueryError{code: "invalid_status", message: "status must be active, revoked, expired, or all"}
+		}
+		filter.Status = raw
+	}
+	if raw := values.Get("after_id"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id < 1 || strconv.FormatInt(id, 10) != raw {
+			return KeyListFilter{}, &keyListQueryError{code: "invalid_after_id", message: "after_id must be a positive integer"}
+		}
+		filter.AfterID = id
+	}
+	if raw := values.Get("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > MaxKeyListLimit {
+			return KeyListFilter{}, &keyListQueryError{code: "invalid_limit", message: "limit must be between 1 and 500"}
+		}
+		filter.Limit = limit
+	}
+	return filter, nil
+}
+
 func (h *KeyHandler) createKey(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var input struct {
-		Name string `json:"name"`
-		Role Role   `json:"role"`
+		Name      string     `json:"name"`
+		Role      Role       `json:"role"`
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
 	if err := decoder.Decode(&input); err != nil {
@@ -180,6 +241,8 @@ func writeManagerError(w http.ResponseWriter, err error, fallback string) {
 	switch {
 	case errors.Is(err, ErrInvalidRole):
 		writeError(w, http.StatusBadRequest, "invalid_role", "role must be reader, writer, or admin")
+	case errors.Is(err, ErrInvalidKeyStatus):
+		writeError(w, http.StatusBadRequest, "invalid_status", "status must be active, revoked, expired, or all")
 	case errors.Is(err, ErrInvalidExpiry):
 		writeError(w, http.StatusBadRequest, "invalid_expiry", "expires_at must be a future timestamp")
 	case errors.Is(err, ErrInvalidKeyName):

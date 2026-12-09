@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -128,12 +129,47 @@ func (s *memoryKeyStore) TouchKey(_ context.Context, id int64) error {
 	return ErrInvalidKey
 }
 
-func (s *memoryKeyStore) ListKeys(context.Context) ([]KeyMetadata, error) {
+func (s *memoryKeyStore) ListKeys(_ context.Context, filter KeyListFilter) ([]KeyMetadata, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if filter.Status == "" {
+		filter.Status = KeyStatusAll
+	}
+	if filter.Limit <= 0 {
+		filter.Limit = DefaultKeyListLimit
+	}
+	if filter.Limit > MaxKeyListLimit {
+		filter.Limit = MaxKeyListLimit
+	}
+	now := time.Now().UTC()
 	keys := make([]KeyMetadata, 0, len(s.metadata))
 	for _, metadata := range s.metadata {
+		if metadata.ID <= filter.AfterID {
+			continue
+		}
+		if filter.Role != nil && metadata.Role != *filter.Role {
+			continue
+		}
+		active := metadata.RevokedAt == nil && (metadata.ExpiresAt == nil || metadata.ExpiresAt.After(now))
+		switch filter.Status {
+		case KeyStatusActive:
+			if !active {
+				continue
+			}
+		case KeyStatusRevoked:
+			if metadata.RevokedAt == nil {
+				continue
+			}
+		case KeyStatusExpired:
+			if metadata.RevokedAt != nil || metadata.ExpiresAt == nil || metadata.ExpiresAt.After(now) {
+				continue
+			}
+		}
 		keys = append(keys, metadata)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].ID < keys[j].ID })
+	if len(keys) > filter.Limit {
+		keys = keys[:filter.Limit]
 	}
 	return keys, nil
 }
@@ -477,7 +513,7 @@ func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 	if body.APIKey == "" || body.APIKey == oldToken || body.Role != RoleWriter || body.ExpiresAt != nil {
 		t.Fatalf("rotation response did not contain one-time replacement metadata: %+v", body)
 	}
-	listed, err := manager.List(context.Background())
+	listed, err := manager.List(context.Background(), KeyListFilter{})
 	if err != nil { t.Fatal(err) }
 	encoded, err := json.Marshal(listed)
 	if err != nil { t.Fatal(err) }

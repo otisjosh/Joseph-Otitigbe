@@ -53,7 +53,7 @@ func TestAPIKeyExpirationPersistenceAuthenticationAndSafeListing(t *testing.T) {
 		})
 	}
 
-	listed, err := manager.List(ctx)
+	listed, err := manager.List(ctx, auth.KeyListFilter{})
 	if err != nil { t.Fatalf("list API keys: %v", err) }
 	byID := map[int64]auth.KeyMetadata{}
 	for _, key := range listed { byID[key.ID] = key }
