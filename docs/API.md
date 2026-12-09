@@ -21,7 +21,7 @@ curl -i -H "Authorization: Bearer ${ATLAS_API_KEY}" \
   "${ATLAS_BASE_URL}/records/42"
 ```
 
-Reader keys can retrieve records; writer keys can retrieve and create records; admin keys can manage API keys, role assignments, and audit logs. Roles and permissions are predefined.
+Reader keys can retrieve records; writer keys can retrieve, create, update, and delete records; admin keys can manage API keys, role assignments, and audit logs. Roles and permissions are predefined.
 
 ## Request IDs
 
@@ -57,7 +57,7 @@ Request body:
 A successful response is `201 Created`:
 
 ```json
-{"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z"}
+{"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z","updated_at":"2026-01-01T12:00:00Z"}
 ```
 
 Retrieve the record using `GET /records/{id}` (requires `records:read`). IDs must be positive base-10 integers without leading zeroes. Email validation requires a valid address with a multi-label domain; the service rejects display-name syntax and malformed domain labels.
@@ -83,13 +83,26 @@ curl -i -H "Authorization: Bearer ${ATLAS_API_KEY}" \
 ```json
 {
   "records": [
-    {"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z"}
+    {"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z","updated_at":"2026-01-01T12:00:00Z"}
   ],
   "next_cursor": "<opaque cursor>"
 }
 ```
 
 Pass `next_cursor` back as `cursor` to fetch the next page. The field is absent when there are no more results. Reuse the same filters and order with a cursor; changing them can produce an inconsistent page. Invalid query parameters return `400 Bad Request` with `invalid_query`, `invalid_limit`, `invalid_cursor`, `invalid_order`, `invalid_timestamp`, or `invalid_time_range`.
+
+Update a record with `PATCH /records/{id}` (requires `records:write`). Send one or both fields; omitted fields stay unchanged, and at least one field is required. Names and emails are trimmed, the email must remain unique under case-insensitive comparison, and `updated_at` advances.
+
+```sh
+curl -i -X PATCH "${ATLAS_BASE_URL}/records/42" \
+  -H "Authorization: Bearer ${ATLAS_API_KEY}" \
+  -H "Content-Type: application/json" \
+  --data '{"name":"Ada Byron"}'
+```
+
+A successful response is `200 OK` with the updated record. Invalid JSON or fields return `400`, a duplicate email returns `409 duplicate_record`, and a missing record returns `404 not_found`.
+
+Delete a record with `DELETE /records/{id}` (requires `records:write`). Success is `204 No Content`. Deletion records a `record.deleted` audit event and emits a `record.deleted` webhook event when an endpoint subscribes to it.
 
 ## API keys and roles
 
@@ -130,7 +143,7 @@ The placeholder is illustrative; Atlas returns the actual key only once. Capture
 
 ## Webhooks
 
-Webhook endpoint management requires `keys:manage`. Atlas currently emits `record.created` after a record creation transaction commits. The transactional outbox means a committed record always has its matching delivery row; if the outbox insert fails, the record creation fails.
+Webhook endpoint management requires `keys:manage`. Atlas emits `record.created`, `record.updated`, and `record.deleted` after the corresponding record transaction commits. The transactional outbox means a committed record change always has its matching delivery rows; if the outbox insert fails, the record change fails.
 
 Register an endpoint:
 
@@ -138,7 +151,7 @@ Register an endpoint:
 curl -i -X POST "${ATLAS_BASE_URL}/webhooks" \
   -H "Authorization: Bearer ${ATLAS_API_KEY}" \
   -H "Content-Type: application/json" \
-  --data '{"name":"billing","url":"https://example.com/hooks/atlas","event_types":["record.created"]}'
+  --data '{"name":"billing","url":"https://example.com/hooks/atlas","event_types":["record.created","record.updated","record.deleted"]}'
 ```
 
 The `201` response includes safe endpoint metadata and the signing `secret` exactly once. It sets `Cache-Control: no-store`. Store the secret in an approved secret manager. Atlas retains the secret in PostgreSQL so it can sign deliveries; restrict database access accordingly.
@@ -148,7 +161,7 @@ The `201` response includes safe endpoint metadata and the signing `secret` exac
   "id": 7,
   "name": "billing",
   "url": "https://example.com/hooks/atlas",
-  "event_types": ["record.created"],
+  "event_types": ["record.created", "record.updated", "record.deleted"],
   "active": true,
   "created_at": "2026-01-01T12:00:00Z",
   "created_by_key_id": 3,
@@ -174,7 +187,8 @@ Deliveries are `POST` requests with a JSON body:
     "id": 42,
     "name": "Ada Lovelace",
     "email": "ada@example.com",
-    "created_at": "2026-01-01T12:00:00Z"
+    "created_at": "2026-01-01T12:00:00Z",
+    "updated_at": "2026-01-01T12:00:00Z"
   }
 }
 ```
@@ -183,7 +197,7 @@ Each request includes:
 
 | Header | Meaning |
 |---|---|
-| `X-Atlas-Event` | Event type, currently `record.created`. |
+| `X-Atlas-Event` | Event type: `record.created`, `record.updated`, or `record.deleted`. |
 | `X-Atlas-Delivery` | Delivery ID. |
 | `X-Atlas-Timestamp` | Unix timestamp in seconds used for signing. |
 | `X-Atlas-Signature` | `sha256=` followed by the hex HMAC-SHA256 of `timestamp + "." + raw_body`. |
@@ -228,7 +242,7 @@ A successful response has an `events` array:
 }
 ```
 
-An empty page is returned as `{"events":[]}`. Events record successful record creation and API-key creation, rotation, role changes, and revocation. Webhook endpoint creation and deactivation are recorded as `webhook_endpoint.created` and `webhook_endpoint.deleted` with safe event-type metadata, never the destination URL or signing secret. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
+An empty page is returned as `{"events":[]}`. Events record successful record creation, update, and deletion, plus API-key creation, rotation, role changes, and revocation. Webhook endpoint creation and deactivation are recorded as `webhook_endpoint.created` and `webhook_endpoint.deleted` with safe event-type metadata, never the destination URL or signing secret. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
 
 ## Rate limits and overload
 
@@ -248,7 +262,7 @@ Source addresses come only from the TCP connection's `RemoteAddr`. Atlas does no
 | `404` | Record or active API key does not exist | `not_found`, `api_key_not_found` |
 | `405` | Method is unsupported; response includes an `Allow` header | `method_not_allowed` |
 | `409` | Duplicate record email or last-admin guard | `duplicate_record`, `last_admin_required` |
-| `413` | Record body exceeds the 1 MiB limit | `request_too_large` |
+| `413` | Record create/update body exceeds the 1 MiB limit | `request_too_large` |
 | `500` | Unexpected record or key-management error | `internal_error` |
 | `503` | Storage, authentication, audit, or readiness dependency unavailable | `storage_unavailable`, `authentication_unavailable`, `audit_unavailable`, `not_ready` |
 

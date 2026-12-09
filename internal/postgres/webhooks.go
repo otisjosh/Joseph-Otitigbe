@@ -225,15 +225,15 @@ func (s *WebhookStore) FailDelivery(ctx context.Context, id int64, nextAttempt t
 	return nil
 }
 
-func enqueueRecordCreatedDeliveries(ctx context.Context, tx pgx.Tx, record records.Record) error {
-	event, payload, err := webhooks.NewRecordCreatedEvent(record.ID, record.Name, record.Email, record.CreatedAt)
+func enqueueRecordEventDeliveries(ctx context.Context, tx pgx.Tx, eventType string, record records.Record) error {
+	event, payload, err := webhooks.NewRecordEvent(eventType, record.ID, record.Name, record.Email, record.CreatedAt, record.UpdatedAt)
 	if err != nil {
-		return fmt.Errorf("build record.created event: %w", err)
+		return fmt.Errorf("build %s event: %w", eventType, err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO atlas_webhook_deliveries (endpoint_id, event_id, event_type, payload)
 		SELECT id, $1, $2, $3 FROM atlas_webhook_endpoints
 		WHERE active AND $2 = ANY(event_types)`, event.ID, event.Type, payload); err != nil {
-		return fmt.Errorf("enqueue record.created deliveries: %w", err)
+		return fmt.Errorf("enqueue %s deliveries: %w", eventType, err)
 	}
 	return nil
 }

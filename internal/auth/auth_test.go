@@ -485,3 +485,29 @@ func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 		t.Fatalf("key list exposed rotation secret/hash: %s", encoded)
 	}
 }
+
+func TestRequiredPermission(t *testing.T) {
+tests := []struct {
+method string
+path   string
+want   Permission
+ok     bool
+}{
+{http.MethodPost, "/records", PermissionRecordsWrite, true},
+{http.MethodGet, "/records", PermissionRecordsRead, true},
+{http.MethodGet, "/records/42", PermissionRecordsRead, true},
+{http.MethodPatch, "/records/42", PermissionRecordsWrite, true},
+{http.MethodDelete, "/records/42", PermissionRecordsWrite, true},
+{http.MethodGet, "/api-keys", PermissionKeysManage, true},
+{http.MethodPost, "/api-keys", PermissionKeysManage, true},
+{http.MethodPatch, "/api-keys/1/role", PermissionKeysManage, true},
+{http.MethodGet, "/webhooks/1/deliveries", PermissionKeysManage, true},
+{http.MethodGet, "/healthz", "", false},
+}
+for _, test := range tests {
+got, ok := RequiredPermission(test.method, test.path)
+if got != test.want || ok != test.ok {
+t.Errorf("RequiredPermission(%q, %q) = %q, %t, want %q, %t", test.method, test.path, got, ok, test.want, test.ok)
+}
+}
+}

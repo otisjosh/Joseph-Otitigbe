@@ -12,6 +12,7 @@ import (
 	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/webhooks"
 )
 
 type Store struct {
@@ -30,9 +31,9 @@ func (s *Store) Create(ctx context.Context, name, email string) (records.Record,
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
 	const query = `INSERT INTO atlas_records (name, email) VALUES ($1, $2)
-		RETURNING id, name, email, created_at`
+		RETURNING id, name, email, created_at, updated_at`
 	var record records.Record
-	err = tx.QueryRow(ctx, query, name, email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt)
+	err = tx.QueryRow(ctx, query, name, email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -47,7 +48,7 @@ func (s *Store) Create(ctx context.Context, name, email string) (records.Record,
 	if err := insertAuditEvent(ctx, tx, audit.Event{ActorKeyID: actorID, Action: "record.created", ResourceType: "record", ResourceID: &record.ID}); err != nil {
 		return records.Record{}, fmt.Errorf("%w: audit record creation: %v", records.ErrUnavailable, err)
 	}
-	if err := enqueueRecordCreatedDeliveries(ctx, tx, record); err != nil {
+	if err := enqueueRecordEventDeliveries(ctx, tx, webhooks.EventRecordCreated, record); err != nil {
 		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -57,13 +58,109 @@ func (s *Store) Create(ctx context.Context, name, email string) (records.Record,
 }
 
 func (s *Store) Get(ctx context.Context, id int64) (records.Record, error) {
-	const query = `SELECT id, name, email, created_at FROM atlas_records WHERE id = $1`
+	const query = `SELECT id, name, email, created_at, updated_at FROM atlas_records WHERE id = $1`
 	var record records.Record
-	err := s.pool.QueryRow(ctx, query, id).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt)
+	err := s.pool.QueryRow(ctx, query, id).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return records.Record{}, records.ErrNotFound
 	}
 	if err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	return record, nil
+}
+
+func (s *Store) Update(ctx context.Context, id int64, input records.UpdateInput) (records.Record, error) {
+	input, err := records.ValidateUpdate(input)
+	if err != nil {
+		return records.Record{}, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	const query = `UPDATE atlas_records
+		SET name = COALESCE($2::text, name), email = COALESCE($3::text, email), updated_at = now()
+		WHERE id = $1
+		RETURNING id, name, email, created_at, updated_at`
+	var record records.Record
+	err = tx.QueryRow(ctx, query, id, input.Name, input.Email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return records.Record{}, records.ErrNotFound
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return records.Record{}, records.ErrDuplicate
+		}
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+
+	var actorID *int64
+	if principal, ok := auth.PrincipalFromContext(ctx); ok {
+		actorID = &principal.KeyID
+	}
+	fields := make([]string, 0, 2)
+	if input.Name != nil {
+		fields = append(fields, "name")
+	}
+	if input.Email != nil {
+		fields = append(fields, "email")
+	}
+	if err := insertAuditEvent(ctx, tx, audit.Event{
+		ActorKeyID:   actorID,
+		Action:       "record.updated",
+		ResourceType: "record",
+		ResourceID:   &record.ID,
+		Details:      map[string]string{"fields": strings.Join(fields, ",")},
+	}); err != nil {
+		return records.Record{}, fmt.Errorf("%w: audit record update: %v", records.ErrUnavailable, err)
+	}
+	if err := enqueueRecordEventDeliveries(ctx, tx, webhooks.EventRecordUpdated, record); err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	return record, nil
+}
+
+func (s *Store) Delete(ctx context.Context, id int64) (records.Record, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var record records.Record
+	err = tx.QueryRow(ctx, `DELETE FROM atlas_records WHERE id = $1
+		RETURNING id, name, email, created_at, updated_at`, id).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return records.Record{}, records.ErrNotFound
+	}
+	if err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+
+	var actorID *int64
+	if principal, ok := auth.PrincipalFromContext(ctx); ok {
+		actorID = &principal.KeyID
+	}
+	if err := insertAuditEvent(ctx, tx, audit.Event{
+		ActorKeyID:   actorID,
+		Action:       "record.deleted",
+		ResourceType: "record",
+		ResourceID:   &record.ID,
+		Details:      map[string]string{},
+	}); err != nil {
+		return records.Record{}, fmt.Errorf("%w: audit record deletion: %v", records.ErrUnavailable, err)
+	}
+	if err := enqueueRecordEventDeliveries(ctx, tx, webhooks.EventRecordDeleted, record); err != nil {
+		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 	}
 	return record, nil
@@ -118,7 +215,7 @@ func (s *Store) List(ctx context.Context, options records.ListOptions) (records.
 	if options.Ascending {
 		direction = "ASC"
 	}
-	query := fmt.Sprintf(`SELECT id, name, email, created_at FROM atlas_records%s
+	query := fmt.Sprintf(`SELECT id, name, email, created_at, updated_at FROM atlas_records%s
 ORDER BY created_at %s, id %s LIMIT %s`, where, direction, direction, addArgument(limit+1))
 
 	rows, err := s.pool.Query(ctx, query, args...)
@@ -130,7 +227,7 @@ ORDER BY created_at %s, id %s LIMIT %s`, where, direction, direction, addArgumen
 	listed := make([]records.Record, 0, limit+1)
 	for rows.Next() {
 		var record records.Record
-		if err := rows.Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt); err != nil {
+		if err := rows.Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt); err != nil {
 			return records.ListResult{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 		}
 		listed = append(listed, record)
