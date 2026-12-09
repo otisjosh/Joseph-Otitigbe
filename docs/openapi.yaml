@@ -1060,6 +1060,67 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /webhooks/{id}/rotate-secret:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Positive webhook endpoint ID.
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+    post:
+      operationId: rotateWebhookSecret
+      summary: Rotate a webhook signing secret
+      description: |
+        Requires keys:manage. Generates a new HMAC signing secret and returns it
+        exactly once with Cache-Control no-store. Pending and in-flight
+        deliveries are marked failed with "secret rotated" because they may have
+        been queued for the previous secret; replay them after the receiver is
+        updated. Inactive endpoints return 409 webhook_inactive.
+      responses:
+        '200':
+          description: The endpoint metadata with the new signing secret.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpointProvisioned'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: The webhook endpoint is inactive.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: webhook_inactive
+                  message: webhook endpoint is inactive
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /webhooks/{id}/deliveries:
     parameters:
       - name: id
@@ -1496,7 +1557,7 @@ components:
           format: int64
         action:
           type: string
-          description: Currently record.created, record.updated, record.deleted, api_key.created, api_key.rotated, api_key.role_changed, api_key.expiry_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.deleted, or authentication.attempt.
+          description: Currently record.created, record.updated, record.deleted, api_key.created, api_key.rotated, api_key.role_changed, api_key.expiry_changed, api_key.revoked, webhook_endpoint.created, webhook_endpoint.updated, webhook_endpoint.secret_rotated, webhook_endpoint.deleted, or authentication.attempt.
         resource_type:
           type: string
           enum: [record, api_key, authentication, webhook_endpoint]
