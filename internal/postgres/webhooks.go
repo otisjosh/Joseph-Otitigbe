@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/webhooks"
 )
@@ -157,6 +158,68 @@ func (s *WebhookStore) ListDeliveries(ctx context.Context, endpointID int64, lim
 		return nil, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
 	return deliveries, nil
+}
+
+func (s *WebhookStore) ReplayDelivery(ctx context.Context, endpointID, deliveryID int64) (webhooks.Delivery, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return webhooks.Delivery{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT active FROM atlas_webhook_endpoints WHERE id = $1`, endpointID).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return webhooks.Delivery{}, webhooks.ErrNotFound
+	}
+	if err != nil {
+		return webhooks.Delivery{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if !active {
+		return webhooks.Delivery{}, webhooks.ErrEndpointInactive
+	}
+
+	var status string
+	err = tx.QueryRow(ctx, `SELECT status FROM atlas_webhook_deliveries
+		WHERE id = $2 AND endpoint_id = $1 FOR UPDATE`, endpointID, deliveryID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return webhooks.Delivery{}, webhooks.ErrDeliveryNotFound
+	}
+	if err != nil {
+		return webhooks.Delivery{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if status != "failed" && status != "succeeded" {
+		return webhooks.Delivery{}, webhooks.ErrDeliveryNotReplayable
+	}
+
+	row := tx.QueryRow(ctx, `UPDATE atlas_webhook_deliveries
+		SET status = 'pending', attempts = 0, next_attempt_at = now(),
+			last_error = NULL, delivered_at = NULL, updated_at = now()
+		WHERE id = $2 AND endpoint_id = $1
+		RETURNING id, endpoint_id, event_id, event_type, status, attempts,
+			next_attempt_at, last_error, created_at, updated_at, delivered_at`, endpointID, deliveryID)
+	delivery, err := scanDelivery(row)
+	if err != nil {
+		return webhooks.Delivery{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+
+	var actorID *int64
+	if principal, ok := auth.PrincipalFromContext(ctx); ok {
+		actorID = &principal.KeyID
+	}
+	if err := insertAuditEvent(ctx, tx, audit.Event{
+		ActorKeyID:   actorID,
+		Action:       "webhook_delivery.replayed",
+		ResourceType: "webhook_endpoint",
+		ResourceID:   &endpointID,
+		Details:      map[string]string{"delivery_id": fmt.Sprintf("%d", deliveryID)},
+	}); err != nil {
+		return webhooks.Delivery{}, fmt.Errorf("%w: audit webhook delivery replay: %v", webhooks.ErrUnavailable, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return webhooks.Delivery{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	return delivery, nil
 }
 
 func (s *WebhookStore) ClaimDeliveries(ctx context.Context, limit int) ([]webhooks.DeliveryJob, error) {

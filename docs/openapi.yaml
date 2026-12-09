@@ -982,6 +982,77 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /webhooks/{id}/deliveries/{deliveryID}/replay:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Positive webhook endpoint ID.
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+      - name: deliveryID
+        in: path
+        required: true
+        description: Positive webhook delivery ID.
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+    post:
+      operationId: replayWebhookDelivery
+      summary: Replay a webhook delivery
+      description: Requires keys:manage. Resets a failed or succeeded delivery to pending, clears attempts, last_error, and delivered_at, and leaves the event ID and payload unchanged. Consumers should keep deduplicating by delivery ID or event ID. Pending or delivering deliveries return 409 delivery_not_replayable. Inactive endpoints return 409 webhook_inactive.
+      responses:
+        '202':
+          description: The delivery was reset to pending and will be retried by the delivery worker.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookDelivery'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: The delivery is pending or delivering, or the endpoint is inactive.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                notReplayable:
+                  value:
+                    error:
+                      code: delivery_not_replayable
+                      message: only failed or succeeded deliveries can be replayed
+                inactiveEndpoint:
+                  value:
+                    error:
+                      code: webhook_inactive
+                      message: webhook endpoint is inactive
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   securitySchemes:
     bearerAuth:

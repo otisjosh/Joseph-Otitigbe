@@ -89,7 +89,8 @@ func TestAPIRouteContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create contract reader: %v", err)
 	}
-	handler := routes(keyStore, recordStore, postgres.NewWebhookStore(pool), pool, newJSONLogger(io.Discard), nil, nil)
+	webhookStore := postgres.NewWebhookStore(pool)
+	handler := routes(keyStore, recordStore, webhookStore, pool, newJSONLogger(io.Discard), nil, nil)
 	seenRequestIDs := make(map[string]bool)
 	request := func(method, path, token, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -306,6 +307,34 @@ func TestAPIRouteContract(t *testing.T) {
 	if err := json.Unmarshal(deliveriesResponse.Body.Bytes(), &deliveryPage); err != nil || len(deliveryPage.Deliveries) != 1 || deliveryPage.Deliveries[0].Status != "pending" {
 		t.Fatalf("GET /webhooks/{id}/deliveries response invalid: err=%v page=%+v", err, deliveryPage)
 	}
+	deliveryID := deliveryPage.Deliveries[0].ID
+	replayPath := fmt.Sprintf("/webhooks/%d/deliveries/%d/replay", webhookEndpoint.ID, deliveryID)
+	assertError(request(http.MethodPost, replayPath, adminToken, ""), http.StatusConflict, "delivery_not_replayable")
+	assertError(request(http.MethodPost, fmt.Sprintf("/webhooks/%d/deliveries/999999999/replay", webhookEndpoint.ID), adminToken, ""), http.StatusNotFound, "delivery_not_found")
+	assertError(request(http.MethodPost, fmt.Sprintf("/webhooks/999999999/deliveries/%d/replay", deliveryID), adminToken, ""), http.StatusNotFound, "webhook_not_found")
+	assertError(request(http.MethodPost, fmt.Sprintf("/webhooks/%d/deliveries/bad-id/replay", webhookEndpoint.ID), adminToken, ""), http.StatusBadRequest, "invalid_delivery_id")
+	replayMethod := request(http.MethodGet, replayPath, adminToken, "")
+	assertError(replayMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if replayMethod.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET replay Allow = %q, want POST", replayMethod.Header().Get("Allow"))
+	}
+	jobs, err := webhookStore.ClaimDeliveries(ctx, 10)
+	if err != nil || len(jobs) != 4 {
+		t.Fatalf("ClaimDeliveries() = %+v, error = %v, want four jobs", jobs, err)
+	}
+	for _, job := range jobs {
+		if err := webhookStore.FailDelivery(ctx, job.ID, time.Now().UTC(), "contract failure", true); err != nil {
+			t.Fatalf("FailDelivery() error = %v", err)
+		}
+	}
+	replay := request(http.MethodPost, replayPath, adminToken, "")
+	if replay.Code != http.StatusAccepted {
+		t.Fatalf("POST replay = %d body=%s, want 202", replay.Code, replay.Body.String())
+	}
+	var replayed webhooks.Delivery
+	if err := json.Unmarshal(replay.Body.Bytes(), &replayed); err != nil || replayed.ID != deliveryID || replayed.Status != "pending" || replayed.Attempts != 0 {
+		t.Fatalf("replay response invalid: err=%v delivery=%+v", err, replayed)
+	}
 	webhookDeleted := request(http.MethodDelete, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
 	if webhookDeleted.Code != http.StatusOK || !strings.Contains(webhookDeleted.Body.String(), `"active":false`) {
 		t.Fatalf("DELETE /webhooks/{id} = %d body=%s, want inactive endpoint", webhookDeleted.Code, webhookDeleted.Body.String())
@@ -322,6 +351,7 @@ func TestAPIRouteContract(t *testing.T) {
 			t.Fatalf("delivery after endpoint deletion = %+v, want failed", delivery)
 		}
 	}
+	assertError(request(http.MethodPost, replayPath, adminToken, ""), http.StatusConflict, "webhook_inactive")
 	assertError(request(http.MethodGet, "/webhooks/999999999", adminToken, ""), http.StatusNotFound, "webhook_not_found")
 	assertError(request(http.MethodGet, "/webhooks/bad-id", adminToken, ""), http.StatusBadRequest, "invalid_webhook_id")
 	assertError(request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=0", webhookEndpoint.ID), adminToken, ""), http.StatusBadRequest, "invalid_limit")

@@ -40,6 +40,9 @@ func (s *fakeWorkerStore) DeleteEndpoint(context.Context, int64, *int64) (Endpoi
 func (s *fakeWorkerStore) ListDeliveries(context.Context, int64, int) ([]Delivery, error) {
 	return nil, nil
 }
+func (s *fakeWorkerStore) ReplayDelivery(context.Context, int64, int64) (Delivery, error) {
+	return Delivery{}, nil
+}
 func (s *fakeWorkerStore) ClaimDeliveries(context.Context, int) ([]DeliveryJob, error) {
 	if s.claimErr != nil {
 		return nil, s.claimErr

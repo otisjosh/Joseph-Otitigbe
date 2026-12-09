@@ -173,6 +173,7 @@ The `201` response includes safe endpoint metadata and the signing `secret` exac
 - `GET /webhooks/{id}` returns one endpoint.
 - `DELETE /webhooks/{id}` deactivates an endpoint. Pending and in-flight deliveries are marked `failed`, and delivery history is retained.
 - `GET /webhooks/{id}/deliveries?limit=50` lists deliveries newest first. The limit is 1–200.
+- `POST /webhooks/{id}/deliveries/{deliveryID}/replay` re-enqueues a `failed` or `succeeded` delivery. It returns `202 Accepted` with the reset delivery in `pending` status, clears `attempts`, `last_error`, and `delivered_at`, and leaves the event ID and payload unchanged. Replaying a `pending` or `delivering` delivery returns `409 delivery_not_replayable`; replaying against an inactive endpoint returns `409 webhook_inactive`. Consumers should continue deduplicating by `X-Atlas-Delivery` or the event ID because a replay reuses both.
 
 Webhook destinations must be public HTTP or HTTPS URLs. Atlas rejects loopback, private, link-local, multicast, carrier-grade NAT, and other non-public addresses at registration and again while dialing. Redirects are not followed, so a redirect response is a delivery failure.
 
@@ -255,7 +256,7 @@ A successful response has an `events` array:
 }
 ```
 
-An empty page is returned as `{"events":[]}`. Events record successful record creation, update, and deletion, plus API-key creation, rotation, role changes, and revocation. Webhook endpoint creation and deactivation are recorded as `webhook_endpoint.created` and `webhook_endpoint.deleted` with safe event-type metadata, never the destination URL or signing secret. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
+An empty page is returned as `{"events":[]}`. Events record successful record creation, update, and deletion, plus API-key creation, rotation, role changes, and revocation. Webhook endpoint creation and deactivation are recorded as `webhook_endpoint.created` and `webhook_endpoint.deleted` with safe event-type metadata, never the destination URL or signing secret. Webhook delivery replays are recorded as `webhook_delivery.replayed` with the delivery ID in `details`. Authentication attempts are recorded as `authentication.attempt` with `outcome` set to `success` or `failure` and the originating `request_id` when available. Successful authentication events include the key ID; failures omit `actor_key_id` and `resource_id` and include a bounded `details.reason` such as `missing_authorization`, `invalid_authorization`, or `invalid_credential`. Authentication auditing is sampled in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never stored. If an authentication audit insert fails, the request returns `503 authentication_unavailable` rather than proceeding. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
 
 ## Rate limits and overload
 
@@ -269,12 +270,12 @@ Source addresses come only from the TCP connection's `RemoteAddr`. Atlas does no
 
 | Status | Meaning | Common codes |
 |---|---|---|
-| `400` | Invalid JSON, fields, IDs, pagination, filters, or time range | `invalid_json`, `invalid_record`, `invalid_record_id`, `invalid_api_key_id`, `invalid_limit`, `invalid_before_id`, `invalid_action`, `invalid_resource_type`, `invalid_actor_key_id`, `invalid_outcome`, `invalid_since`, `invalid_until`, `invalid_time_range`, `invalid_query`, `invalid_role` |
+| `400` | Invalid JSON, fields, IDs, pagination, filters, or time range | `invalid_json`, `invalid_record`, `invalid_record_id`, `invalid_api_key_id`, `invalid_webhook_id`, `invalid_delivery_id`, `invalid_limit`, `invalid_before_id`, `invalid_action`, `invalid_resource_type`, `invalid_actor_key_id`, `invalid_outcome`, `invalid_since`, `invalid_until`, `invalid_time_range`, `invalid_query`, `invalid_role` |
 | `401` | Missing, malformed, incorrect, revoked, or expired API key | `authentication_required`, `invalid_api_key` |
 | `403` | Valid key lacks the required permission | `permission_denied` |
-| `404` | Record or active API key does not exist | `not_found`, `api_key_not_found` |
+| `404` | Record, active API key, webhook endpoint, or delivery does not exist | `not_found`, `api_key_not_found`, `webhook_not_found`, `delivery_not_found` |
 | `405` | Method is unsupported; response includes an `Allow` header | `method_not_allowed` |
-| `409` | Duplicate record email or last-admin guard | `duplicate_record`, `last_admin_required` |
+| `409` | Duplicate record email, last-admin guard, inactive webhook, or non-replayable delivery | `duplicate_record`, `last_admin_required`, `webhook_inactive`, `delivery_not_replayable` |
 | `413` | Record create/update body exceeds the 1 MiB limit | `request_too_large` |
 | `500` | Unexpected record or key-management error | `internal_error` |
 | `503` | Storage, authentication, audit, or readiness dependency unavailable | `storage_unavailable`, `authentication_unavailable`, `audit_unavailable`, `not_ready` |
