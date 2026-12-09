@@ -30,6 +30,10 @@ type handlerStore struct {
 	replayDeliveryID int64
 	updatedID        int64
 	updatedActor     *int64
+	rotatedSecret    string
+	rotatedID        int64
+	rotatedActor     *int64
+	rotateErr        error
 }
 
 func (s *handlerStore) CreateEndpoint(_ context.Context, endpoint Endpoint, secret string) (Endpoint, error) {
@@ -85,6 +89,26 @@ func (s *handlerStore) UpdateEndpoint(_ context.Context, id int64, update Endpoi
 		s.endpoints[i] = endpoint
 		s.updatedID = id
 		s.updatedActor = actorID
+		return endpoint, nil
+	}
+	return Endpoint{}, ErrNotFound
+}
+func (s *handlerStore) RotateEndpointSecret(_ context.Context, id int64, secret string, actorID *int64) (Endpoint, error) {
+	if s.rotateErr != nil {
+		return Endpoint{}, s.rotateErr
+	}
+	for i, endpoint := range s.endpoints {
+		if endpoint.ID != id {
+			continue
+		}
+		if !endpoint.Active {
+			return Endpoint{}, ErrEndpointInactive
+		}
+		endpoint.UpdatedAt = time.Now().UTC()
+		s.endpoints[i] = endpoint
+		s.rotatedSecret = secret
+		s.rotatedID = id
+		s.rotatedActor = actorID
 		return endpoint, nil
 	}
 	return Endpoint{}, ErrNotFound
@@ -248,6 +272,83 @@ func TestHandlerUpdatesEndpoint(t *testing.T) {
 	handler.ServeHTTP(empty, handlerRequest(http.MethodPatch, "/webhooks/1", `{}`, true))
 	if empty.Code != http.StatusBadRequest {
 		t.Fatalf("empty update status = %d, want 400", empty.Code)
+	}
+}
+
+func TestHandlerRotatesEndpointSecret(t *testing.T) {
+	store := &handlerStore{endpoints: []Endpoint{{
+		ID:         1,
+		Name:       "Billing",
+		URL:        "https://example.com/hooks",
+		EventTypes: []string{EventRecordCreated},
+		Active:     true,
+	}}}
+	handler := NewHandler(store, allowAllURL)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, handlerRequest(http.MethodPost, "/webhooks/1/rotate-secret", "", true))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("rotate status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", recorder.Header().Get("Cache-Control"))
+	}
+	var rotated EndpointWithSecret
+	if err := json.Unmarshal(recorder.Body.Bytes(), &rotated); err != nil {
+		t.Fatalf("decode rotate response: %v", err)
+	}
+	if rotated.ID != 1 || rotated.Secret == "" {
+		t.Fatalf("rotated endpoint = %+v, want endpoint 1 with a secret", rotated)
+	}
+	if store.rotatedSecret != rotated.Secret || store.rotatedID != 1 {
+		t.Fatalf("stored rotation = %q/%d, want response secret for endpoint 1", store.rotatedSecret, store.rotatedID)
+	}
+	if store.rotatedActor == nil || *store.rotatedActor != 99 {
+		t.Fatalf("rotated actor = %v, want 99", store.rotatedActor)
+	}
+}
+
+func TestHandlerRejectsInvalidSecretRotations(t *testing.T) {
+	tests := []struct {
+		name       string
+		store      *handlerStore
+		method     string
+		path       string
+		principal  bool
+		wantStatus int
+		wantCode   string
+		wantAllow  string
+	}{
+		{name: "missing principal", store: &handlerStore{}, method: http.MethodPost, path: "/webhooks/1/rotate-secret", wantStatus: http.StatusUnauthorized, wantCode: "authentication_required"},
+		{name: "wrong method", store: &handlerStore{}, method: http.MethodGet, path: "/webhooks/1/rotate-secret", principal: true, wantStatus: http.StatusMethodNotAllowed, wantCode: "method_not_allowed", wantAllow: http.MethodPost},
+		{name: "invalid id", store: &handlerStore{}, method: http.MethodPost, path: "/webhooks/abc/rotate-secret", principal: true, wantStatus: http.StatusBadRequest, wantCode: "invalid_webhook_id"},
+		{name: "missing endpoint", store: &handlerStore{}, method: http.MethodPost, path: "/webhooks/1/rotate-secret", principal: true, wantStatus: http.StatusNotFound, wantCode: "webhook_not_found"},
+		{name: "inactive endpoint", store: &handlerStore{endpoints: []Endpoint{{ID: 1, Active: false}}}, method: http.MethodPost, path: "/webhooks/1/rotate-secret", principal: true, wantStatus: http.StatusConflict, wantCode: "webhook_inactive"},
+		{name: "storage unavailable", store: &handlerStore{rotateErr: ErrUnavailable}, method: http.MethodPost, path: "/webhooks/1/rotate-secret", principal: true, wantStatus: http.StatusServiceUnavailable, wantCode: "storage_unavailable"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			handler := NewHandler(test.store, allowAllURL)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, handlerRequest(test.method, test.path, "", test.principal))
+			if recorder.Code != test.wantStatus {
+				t.Fatalf("status = %d, body = %s, want %d", recorder.Code, recorder.Body.String(), test.wantStatus)
+			}
+			var response struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode error response: %v", err)
+			}
+			if response.Error.Code != test.wantCode {
+				t.Fatalf("error code = %q, want %q", response.Error.Code, test.wantCode)
+			}
+			if test.wantAllow != "" && recorder.Header().Get("Allow") != test.wantAllow {
+				t.Fatalf("Allow = %q, want %q", recorder.Header().Get("Allow"), test.wantAllow)
+			}
+		})
 	}
 }
 

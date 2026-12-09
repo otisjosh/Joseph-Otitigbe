@@ -151,6 +151,51 @@ func (s *WebhookStore) UpdateEndpoint(ctx context.Context, id int64, update webh
 	return endpoint, nil
 }
 
+func (s *WebhookStore) RotateEndpointSecret(ctx context.Context, id int64, secret string, actorID *int64) (webhooks.Endpoint, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT active FROM atlas_webhook_endpoints WHERE id = $1 FOR UPDATE`, id).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return webhooks.Endpoint{}, webhooks.ErrNotFound
+	}
+	if err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if !active {
+		return webhooks.Endpoint{}, webhooks.ErrEndpointInactive
+	}
+
+	endpoint, err := scanEndpoint(tx.QueryRow(ctx, `UPDATE atlas_webhook_endpoints
+		SET secret = $2, updated_at = now() WHERE id = $1
+		RETURNING id, name, url, event_types, active, created_at, updated_at, created_by_key_id`, id, secret))
+	if err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE atlas_webhook_deliveries
+		SET status = 'failed', last_error = 'secret rotated', updated_at = now()
+		WHERE endpoint_id = $1 AND status IN ('pending', 'delivering')`, id); err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: fail pending deliveries: %v", webhooks.ErrUnavailable, err)
+	}
+	if err := insertAuditEvent(ctx, tx, audit.Event{
+		ActorKeyID:   actorID,
+		Action:       "webhook_endpoint.secret_rotated",
+		ResourceType: "webhook_endpoint",
+		ResourceID:   &endpoint.ID,
+		Details:      map[string]string{},
+	}); err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: audit webhook secret rotation: %v", webhooks.ErrUnavailable, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	return endpoint, nil
+}
+
 func (s *WebhookStore) DeleteEndpoint(ctx context.Context, id int64, actorID *int64) (webhooks.Endpoint, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
