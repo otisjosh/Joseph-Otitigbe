@@ -381,8 +381,61 @@ func TestAPIRouteContract(t *testing.T) {
 	if nextPage.Code != http.StatusOK || json.Unmarshal(nextPage.Body.Bytes(), &next) != nil || len(next.Events) != 1 || next.Events[0].ID >= page.Events[0].ID {
 		t.Fatalf("exclusive audit cursor behavior incorrect: status=%d events=%d", nextPage.Code, len(next.Events))
 	}
+	auditEvents := func(res *httptest.ResponseRecorder) []audit.Event {
+		t.Helper()
+		if res.Code != http.StatusOK {
+			t.Fatalf("audit filter status = %d, body = %s", res.Code, res.Body.String())
+		}
+		var page struct {
+			Events []audit.Event `json:"events"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode audit filter response: %v", err)
+		}
+		return page.Events
+	}
+	if err := postgres.NewAuditStore(pool).RecordAuthentication(ctx, audit.OutcomeFailure, "invalid_credential", "0123456789abcdef0123456789abcdef", nil); err != nil {
+		t.Fatalf("record authentication audit event: %v", err)
+	}
+	recordAudit := auditEvents(request(http.MethodGet, "/audit-logs?action=record.created&limit=10", adminToken, ""))
+	if len(recordAudit) < 2 {
+		t.Fatalf("action filter events = %d, want at least 2", len(recordAudit))
+	}
+	for _, event := range recordAudit {
+		if event.Action != "record.created" {
+			t.Fatalf("action filter returned %q, want record.created", event.Action)
+		}
+	}
+	authAudit := auditEvents(request(http.MethodGet, "/audit-logs?resource_type=authentication&outcome=failure&limit=10", adminToken, ""))
+	if len(authAudit) != 1 || authAudit[0].Outcome != audit.OutcomeFailure {
+		t.Fatalf("authentication filter events = %+v, want one failure", authAudit)
+	}
+	actorAudit := auditEvents(request(http.MethodGet, fmt.Sprintf("/audit-logs?actor_key_id=%d&limit=10", admin.ID), adminToken, ""))
+	if len(actorAudit) == 0 {
+		t.Fatal("actor filter returned no events")
+	}
+	for _, event := range actorAudit {
+		if event.ActorKeyID == nil || *event.ActorKeyID != admin.ID {
+			t.Fatalf("actor filter returned actor %v, want %d", event.ActorKeyID, admin.ID)
+		}
+	}
+	since := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	until := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	timeAudit := auditEvents(request(http.MethodGet, fmt.Sprintf("/audit-logs?since=%s&until=%s&limit=10", since, until), adminToken, ""))
+	if len(timeAudit) == 0 {
+		t.Fatal("time range filter returned no events")
+	}
 	assertError(request(http.MethodGet, "/audit-logs?limit=501", adminToken, ""), http.StatusBadRequest, "invalid_limit")
 	assertError(request(http.MethodGet, "/audit-logs?before_id=01", adminToken, ""), http.StatusBadRequest, "invalid_before_id")
+	assertError(request(http.MethodGet, "/audit-logs?action=", adminToken, ""), http.StatusBadRequest, "invalid_action")
+	assertError(request(http.MethodGet, "/audit-logs?resource_type=bogus", adminToken, ""), http.StatusBadRequest, "invalid_resource_type")
+	assertError(request(http.MethodGet, "/audit-logs?actor_key_id=0", adminToken, ""), http.StatusBadRequest, "invalid_actor_key_id")
+	assertError(request(http.MethodGet, "/audit-logs?outcome=bogus", adminToken, ""), http.StatusBadRequest, "invalid_outcome")
+	assertError(request(http.MethodGet, "/audit-logs?since=bad", adminToken, ""), http.StatusBadRequest, "invalid_since")
+	assertError(request(http.MethodGet, "/audit-logs?until=bad", adminToken, ""), http.StatusBadRequest, "invalid_until")
+	assertError(request(http.MethodGet, "/audit-logs?since=2026-01-02T00:00:00Z&until=2026-01-01T00:00:00Z", adminToken, ""), http.StatusBadRequest, "invalid_time_range")
+	assertError(request(http.MethodGet, "/audit-logs?unknown=1", adminToken, ""), http.StatusBadRequest, "invalid_query")
+	assertError(request(http.MethodGet, "/audit-logs?limit=1&limit=2", adminToken, ""), http.StatusBadRequest, "invalid_query")
 	assertError(request(http.MethodPost, "/audit-logs", adminToken, ""), http.StatusMethodNotAllowed, "method_not_allowed")
 	assertError(request(http.MethodPost, "/roles", adminToken, ""), http.StatusMethodNotAllowed, "method_not_allowed")
 }

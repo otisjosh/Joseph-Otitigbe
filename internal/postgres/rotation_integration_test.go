@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 )
 
@@ -49,7 +50,7 @@ func TestAPIKeyRotationIsAtomicPreservesMetadataAndAudits(t *testing.T) {
 		})
 	}
 
-	events, err := NewAuditStore(pool).ListEvents(ctx, 100, 0)
+	events, err := NewAuditStore(pool).ListEvents(ctx, audit.ListOptions{Limit: 100})
 	if err != nil { t.Fatalf("ListEvents(): %v", err) }
 	found := false
 	for _, event := range events {

@@ -210,10 +210,23 @@ A delivery succeeds on any `2xx` response. `408`, `429`, and `5xx` responses are
 
 `GET /audit-logs` requires `keys:manage` and returns up to 500 events, newest first. The default `limit` is 100. `before_id` is an exclusive cursor: pass the final event ID from the previous page to request older events.
 
+Filters can be combined:
+
 ```text
 GET /audit-logs?limit=100
 GET /audit-logs?limit=100&before_id=123
+GET /audit-logs?action=record.created&limit=100
+GET /audit-logs?resource_type=authentication&outcome=failure&limit=100
+GET /audit-logs?actor_key_id=3&before_id=123
+GET /audit-logs?since=2026-01-01T00:00:00Z&until=2026-01-02T00:00:00Z
 ```
+
+- `action` matches one exact action name.
+- `resource_type` is one of `record`, `api_key`, `authentication`, or `webhook_endpoint`.
+- `actor_key_id` filters by the API key that performed the action.
+- `outcome` is `success` or `failure`.
+- `since` and `until` are inclusive RFC 3339 timestamps; `since` must not be after `until`.
+- Unknown or repeated query parameters are rejected with `400 invalid_query`.
 
 A successful response has an `events` array:
 
@@ -256,7 +269,7 @@ Source addresses come only from the TCP connection's `RemoteAddr`. Atlas does no
 
 | Status | Meaning | Common codes |
 |---|---|---|
-| `400` | Invalid JSON, fields, IDs, or pagination | `invalid_json`, `invalid_record`, `invalid_record_id`, `invalid_api_key_id`, `invalid_limit`, `invalid_before_id`, `invalid_role` |
+| `400` | Invalid JSON, fields, IDs, pagination, filters, or time range | `invalid_json`, `invalid_record`, `invalid_record_id`, `invalid_api_key_id`, `invalid_limit`, `invalid_before_id`, `invalid_action`, `invalid_resource_type`, `invalid_actor_key_id`, `invalid_outcome`, `invalid_since`, `invalid_until`, `invalid_time_range`, `invalid_query`, `invalid_role` |
 | `401` | Missing, malformed, incorrect, revoked, or expired API key | `authentication_required`, `invalid_api_key` |
 | `403` | Valid key lacks the required permission | `permission_denied` |
 | `404` | Record or active API key does not exist | `not_found`, `api_key_not_found` |

@@ -56,6 +56,19 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if !hasRequestID || !hasOutcome {
 		t.Fatalf("audit metadata columns present = request_id:%t outcome:%t, want both true", hasRequestID, hasOutcome)
 	}
+	var auditFilterIndexes int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname IN (
+			'atlas_audit_events_action_id_idx',
+			'atlas_audit_events_resource_type_id_idx',
+			'atlas_audit_events_actor_key_id_id_idx',
+			'atlas_audit_events_outcome_id_idx'
+		)`).Scan(&auditFilterIndexes); err != nil {
+		t.Fatalf("inspect audit filter indexes: %v", err)
+	}
+	if auditFilterIndexes != 4 {
+		t.Fatalf("audit filter index count = %d, want 4", auditFilterIndexes)
+	}
 	var hasPaginationIndex bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM pg_indexes
