@@ -798,6 +798,7 @@ paths:
                     event_types: [record.created, record.updated, record.deleted]
                     active: true
                     created_at: '2026-01-01T12:00:00Z'
+                    updated_at: '2026-01-01T12:00:00Z'
                     created_by_key_id: 3
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -858,6 +859,7 @@ paths:
                 event_types: [record.created, record.updated, record.deleted]
                 active: true
                 created_at: '2026-01-01T12:00:00Z'
+                updated_at: '2026-01-01T12:00:00Z'
                 created_by_key_id: 3
                 secret: whsec_example
         '400':
@@ -899,6 +901,45 @@ paths:
       responses:
         '200':
           description: Webhook endpoint metadata.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpoint'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          description: Webhook storage is unavailable.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      operationId: updateWebhook
+      summary: Update a webhook endpoint
+      description: Requires keys:manage. Applies only the supplied fields. Changing the URL does not rotate the signing secret. Deactivating marks pending or in-flight deliveries as failed; reactivating does not retry them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookEndpointUpdate'
+      responses:
+        '200':
+          description: The updated endpoint.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/RequestID'
@@ -1438,9 +1479,33 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/WebhookEventType'
+    WebhookEndpointUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Public HTTP or HTTPS destination. Loopback, private, link-local, and other non-public addresses are rejected.
+        event_types:
+          type: array
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/WebhookEventType'
+        active:
+          type: boolean
+          description: Set false to deactivate the endpoint and fail pending or in-flight deliveries. Set true to reactivate it without retrying old deliveries.
     WebhookEndpointFields:
       type: object
-      required: [id, name, url, event_types, active, created_at]
+      required: [id, name, url, event_types, active, created_at, updated_at]
       properties:
         id:
           type: integer
@@ -1458,6 +1523,9 @@ components:
         active:
           type: boolean
         created_at:
+          type: string
+          format: date-time
+        updated_at:
           type: string
           format: date-time
         created_by_key_id:
