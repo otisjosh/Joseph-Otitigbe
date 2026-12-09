@@ -14,15 +14,19 @@ import (
 )
 
 type handlerStore struct {
-	endpoints     []Endpoint
-	deliveries    []Delivery
-	created       Endpoint
-	createdSecret string
-	createErr     error
-	listErr       error
-	getErr        error
-	deleteErr     error
-	deliveriesErr error
+	endpoints        []Endpoint
+	deliveries       []Delivery
+	created          Endpoint
+	createdSecret    string
+	createErr        error
+	listErr          error
+	getErr           error
+	deleteErr        error
+	deliveriesErr    error
+	replayErr        error
+	replayed         Delivery
+	replayEndpointID int64
+	replayDeliveryID int64
 }
 
 func (s *handlerStore) CreateEndpoint(_ context.Context, endpoint Endpoint, secret string) (Endpoint, error) {
@@ -71,6 +75,14 @@ func (s *handlerStore) ListDeliveries(context.Context, int64, int) ([]Delivery, 
 		return nil, s.deliveriesErr
 	}
 	return s.deliveries, nil
+}
+func (s *handlerStore) ReplayDelivery(_ context.Context, endpointID, deliveryID int64) (Delivery, error) {
+	if s.replayErr != nil {
+		return Delivery{}, s.replayErr
+	}
+	s.replayEndpointID = endpointID
+	s.replayDeliveryID = deliveryID
+	return s.replayed, nil
 }
 func (s *handlerStore) ClaimDeliveries(context.Context, int) ([]DeliveryJob, error) {
 	return nil, nil
@@ -252,6 +264,72 @@ func TestHandlerMapsStoreFailures(t *testing.T) {
 			}
 			if response.Error.Code != test.wantCode {
 				t.Fatalf("error code = %q, want %q", response.Error.Code, test.wantCode)
+			}
+		})
+	}
+}
+
+func TestHandlerReplaysDeliveries(t *testing.T) {
+	store := &handlerStore{replayed: Delivery{ID: 4, EndpointID: 1, EventID: "evt-1", EventType: EventRecordCreated, Status: "pending"}}
+	handler := NewHandler(store, allowAllURL)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, handlerRequest(http.MethodPost, "/webhooks/1/deliveries/4/replay", "", true))
+	if res.Code != http.StatusAccepted {
+		t.Fatalf("replay status = %d, body = %s", res.Code, res.Body.String())
+	}
+	var delivery Delivery
+	if err := json.Unmarshal(res.Body.Bytes(), &delivery); err != nil {
+		t.Fatalf("decode replay response: %v", err)
+	}
+	if delivery.ID != 4 || delivery.Status != "pending" {
+		t.Fatalf("replayed delivery = %+v, want pending delivery 4", delivery)
+	}
+	if store.replayEndpointID != 1 || store.replayDeliveryID != 4 {
+		t.Fatalf("store replay IDs = %d/%d, want 1/4", store.replayEndpointID, store.replayDeliveryID)
+	}
+}
+
+func TestHandlerRejectsInvalidDeliveryReplays(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		err    error
+		status int
+		code   string
+		allow  string
+	}{
+		{name: "not replayable", method: http.MethodPost, path: "/webhooks/1/deliveries/4/replay", err: ErrDeliveryNotReplayable, status: http.StatusConflict, code: "delivery_not_replayable"},
+		{name: "inactive endpoint", method: http.MethodPost, path: "/webhooks/1/deliveries/4/replay", err: ErrEndpointInactive, status: http.StatusConflict, code: "webhook_inactive"},
+		{name: "missing endpoint", method: http.MethodPost, path: "/webhooks/1/deliveries/4/replay", err: ErrNotFound, status: http.StatusNotFound, code: "webhook_not_found"},
+		{name: "missing delivery", method: http.MethodPost, path: "/webhooks/1/deliveries/4/replay", err: ErrDeliveryNotFound, status: http.StatusNotFound, code: "delivery_not_found"},
+		{name: "storage unavailable", method: http.MethodPost, path: "/webhooks/1/deliveries/4/replay", err: ErrUnavailable, status: http.StatusServiceUnavailable, code: "storage_unavailable"},
+		{name: "invalid delivery id", method: http.MethodPost, path: "/webhooks/1/deliveries/abc/replay", status: http.StatusBadRequest, code: "invalid_delivery_id"},
+		{name: "wrong method", method: http.MethodGet, path: "/webhooks/1/deliveries/4/replay", status: http.StatusMethodNotAllowed, code: "method_not_allowed", allow: http.MethodPost},
+		{name: "unknown path", method: http.MethodGet, path: "/webhooks/1/deliveries/4", status: http.StatusNotFound, code: "not_found"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := &handlerStore{replayErr: test.err}
+			handler := NewHandler(store, allowAllURL)
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, handlerRequest(test.method, test.path, "", true))
+			if res.Code != test.status {
+				t.Fatalf("status = %d, body = %s, want %d", res.Code, res.Body.String(), test.status)
+			}
+			var response struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(res.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode error response: %v", err)
+			}
+			if response.Error.Code != test.code {
+				t.Fatalf("error code = %q, want %q", response.Error.Code, test.code)
+			}
+			if test.allow != "" && res.Header().Get("Allow") != test.allow {
+				t.Fatalf("Allow = %q, want %q", res.Header().Get("Allow"), test.allow)
 			}
 		})
 	}

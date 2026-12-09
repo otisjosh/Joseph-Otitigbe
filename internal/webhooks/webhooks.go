@@ -36,10 +36,13 @@ const (
 )
 
 var (
-	ErrInvalidEndpoint  = errors.New("invalid webhook endpoint")
-	ErrInvalidEventType = errors.New("unsupported webhook event type")
-	ErrNotFound         = errors.New("webhook endpoint not found")
-	ErrUnavailable      = errors.New("webhook storage unavailable")
+	ErrInvalidEndpoint       = errors.New("invalid webhook endpoint")
+	ErrInvalidEventType      = errors.New("unsupported webhook event type")
+	ErrNotFound              = errors.New("webhook endpoint not found")
+	ErrDeliveryNotFound      = errors.New("webhook delivery not found")
+	ErrDeliveryNotReplayable = errors.New("webhook delivery is not replayable")
+	ErrEndpointInactive      = errors.New("webhook endpoint is inactive")
+	ErrUnavailable           = errors.New("webhook storage unavailable")
 )
 
 var supportedEventTypes = map[string]struct{}{
@@ -105,6 +108,7 @@ type Store interface {
 	GetEndpoint(ctx context.Context, id int64) (Endpoint, error)
 	DeleteEndpoint(ctx context.Context, id int64, actorID *int64) (Endpoint, error)
 	ListDeliveries(ctx context.Context, endpointID int64, limit int) ([]Delivery, error)
+	ReplayDelivery(ctx context.Context, endpointID, deliveryID int64) (Delivery, error)
 	ClaimDeliveries(ctx context.Context, limit int) ([]DeliveryJob, error)
 	CompleteDelivery(ctx context.Context, id int64) error
 	FailDelivery(ctx context.Context, id int64, nextAttempt time.Time, lastError string, final bool) error

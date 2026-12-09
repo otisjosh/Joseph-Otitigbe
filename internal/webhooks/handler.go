@@ -135,6 +135,17 @@ func (h *Handler) manageEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.deleteEndpoint(w, r, id)
 	case len(parts) == 2 && parts[1] == "deliveries" && r.Method == http.MethodGet:
 		h.listDeliveries(w, r, id)
+	case len(parts) == 4 && parts[1] == "deliveries" && parts[3] == "replay":
+		deliveryID, err := parseWebhookID(parts[2])
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_delivery_id", "delivery ID must be a positive integer")
+			return
+		}
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		h.replayDelivery(w, r, id, deliveryID)
 	case len(parts) == 1:
 		methodNotAllowed(w, "GET, DELETE")
 	case len(parts) == 2 && parts[1] == "deliveries":
@@ -200,6 +211,24 @@ func (h *Handler) listDeliveries(w http.ResponseWriter, r *http.Request, id int6
 	writeJSON(w, http.StatusOK, struct {
 		Deliveries []Delivery `json:"deliveries"`
 	}{Deliveries: deliveries})
+}
+
+func (h *Handler) replayDelivery(w http.ResponseWriter, r *http.Request, endpointID, deliveryID int64) {
+	delivery, err := h.store.ReplayDelivery(r.Context(), endpointID, deliveryID)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusNotFound, "webhook_not_found", "webhook endpoint not found")
+	case errors.Is(err, ErrDeliveryNotFound):
+		writeError(w, http.StatusNotFound, "delivery_not_found", "webhook delivery not found")
+	case errors.Is(err, ErrDeliveryNotReplayable):
+		writeError(w, http.StatusConflict, "delivery_not_replayable", "only failed or succeeded deliveries can be replayed")
+	case errors.Is(err, ErrEndpointInactive):
+		writeError(w, http.StatusConflict, "webhook_inactive", "webhook endpoint is inactive")
+	case err != nil:
+		writeStoreError(w, err)
+	default:
+		writeJSON(w, http.StatusAccepted, delivery)
+	}
 }
 
 func parseWebhookID(raw string) (int64, error) {
