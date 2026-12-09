@@ -198,6 +198,78 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /records/bulk:
+    post:
+      operationId: bulkCreateRecords
+      summary: Create up to 100 records atomically
+      description: |
+        Requires the records:write permission. All records are validated and
+        inserted in one transaction. If any record is invalid, duplicates
+        another record in the batch, or duplicates an existing email, nothing is
+        created. Each created record emits its own record.created audit event
+        and webhook event.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordBulkInput'
+            example:
+              records:
+                - name: Ada Lovelace
+                  email: ada@example.com
+                - name: Grace Hopper
+                  email: grace@example.com
+      responses:
+        '201':
+          description: All records were created.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordBulkResult'
+              example:
+                records:
+                  - id: 42
+                    name: Ada Lovelace
+                    email: ada@example.com
+                    created_at: '2026-01-01T12:00:00Z'
+                    updated_at: '2026-01-01T12:00:00Z'
+                  - id: 43
+                    name: Grace Hopper
+                    email: grace@example.com
+                    created_at: '2026-01-01T12:00:00Z'
+                    updated_at: '2026-01-01T12:00:00Z'
+        '400':
+          description: Invalid JSON, an empty or oversized batch, or invalid record fields (invalid_json or invalid_record).
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          description: A normalized email duplicates another record in the batch or an existing record.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: duplicate_record
+                  message: a record with this email already exists
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /records/{id}:
     parameters:
       - name: id
@@ -1330,6 +1402,26 @@ components:
           type: string
           format: email
           maxLength: 254
+    RecordBulkInput:
+      type: object
+      additionalProperties: false
+      required: [records]
+      properties:
+        records:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/RecordInput'
+    RecordBulkResult:
+      type: object
+      additionalProperties: false
+      required: [records]
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
     Record:
       type: object
       additionalProperties: false

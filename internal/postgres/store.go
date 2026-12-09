@@ -24,37 +24,61 @@ func NewStore(pool *pgxpool.Pool) *Store {
 }
 
 func (s *Store) Create(ctx context.Context, name, email string) (records.Record, error) {
+	created, err := s.BulkCreate(ctx, []records.RecordInput{{Name: name, Email: email}})
+	if err != nil {
+		return records.Record{}, err
+	}
+	return created[0], nil
+}
+
+func (s *Store) BulkCreate(ctx context.Context, inputs []records.RecordInput) ([]records.Record, error) {
+	if len(inputs) == 0 || len(inputs) > records.MaxBulkRecords {
+		return nil, records.ErrInvalidRecord
+	}
+	normalized := make([]records.RecordInput, len(inputs))
+	for i, input := range inputs {
+		name, email, err := records.ValidateRecord(input.Name, input.Email)
+		if err != nil {
+			return nil, err
+		}
+		normalized[i] = records.RecordInput{Name: name, Email: email}
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
-	const query = `INSERT INTO atlas_records (name, email) VALUES ($1, $2)
-		RETURNING id, name, email, created_at, updated_at`
-	var record records.Record
-	err = tx.QueryRow(ctx, query, name, email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return records.Record{}, records.ErrDuplicate
-		}
-		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
-	}
 	var actorID *int64
 	if principal, ok := auth.PrincipalFromContext(ctx); ok {
 		actorID = &principal.KeyID
 	}
-	if err := insertAuditEvent(ctx, tx, audit.Event{ActorKeyID: actorID, Action: "record.created", ResourceType: "record", ResourceID: &record.ID}); err != nil {
-		return records.Record{}, fmt.Errorf("%w: audit record creation: %v", records.ErrUnavailable, err)
-	}
-	if err := enqueueRecordEventDeliveries(ctx, tx, webhooks.EventRecordCreated, record); err != nil {
-		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	created := make([]records.Record, 0, len(normalized))
+	for _, input := range normalized {
+		const query = `INSERT INTO atlas_records (name, email) VALUES ($1, $2)
+			RETURNING id, name, email, created_at, updated_at`
+		var record records.Record
+		err = tx.QueryRow(ctx, query, input.Name, input.Email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return nil, records.ErrDuplicate
+			}
+			return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+		}
+		if err := insertAuditEvent(ctx, tx, audit.Event{ActorKeyID: actorID, Action: "record.created", ResourceType: "record", ResourceID: &record.ID}); err != nil {
+			return nil, fmt.Errorf("%w: audit record creation: %v", records.ErrUnavailable, err)
+		}
+		if err := enqueueRecordEventDeliveries(ctx, tx, webhooks.EventRecordCreated, record); err != nil {
+			return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+		}
+		created = append(created, record)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return records.Record{}, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 	}
-	return record, nil
+	return created, nil
 }
 
 func (s *Store) Get(ctx context.Context, id int64) (records.Record, error) {

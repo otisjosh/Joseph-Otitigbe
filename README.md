@@ -109,7 +109,7 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 - `GET /healthz` is a public liveness probe and does not query PostgreSQL.
 - `GET /readyz` is a public readiness probe with a two-second PostgreSQL ping timeout.
 - Every request receives a generated `X-Request-ID` response header.
-- `GET /records` supports case-insensitive search and filters, ascending or descending creation-time order, and opaque cursor pagination. `PATCH /records/{id}` updates name or email, and `DELETE /records/{id}` removes a record.
+- `GET /records` supports case-insensitive search and filters, ascending or descending creation-time order, and opaque cursor pagination. `POST /records/bulk` creates up to 100 records atomically; an invalid or duplicate entry rolls back the whole batch. `PATCH /records/{id}` updates name or email, and `DELETE /records/{id}` removes a record.
 - `GET /audit-logs` supports action, resource type, actor key, outcome, and inclusive time-range filters alongside cursor pagination.
 - `GET /api-keys` supports role and lifecycle-state filters plus ID-cursor pagination, so large key inventories can be inspected without loading every key at once. Admins can extend or clear an active key's expiry with `PATCH /api-keys/{id}/expiry` without rotating its secret.
 - Admins can register webhook endpoints with `POST /webhooks`; `record.created`, `record.updated`, and `record.deleted` events are delivered with HMAC-SHA256 signatures and bounded retries. `PATCH /webhooks/{id}` updates a name, URL, event subscription, or active state without rotating the signing secret.

@@ -60,6 +60,17 @@ A successful response is `201 Created`:
 {"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z","updated_at":"2026-01-01T12:00:00Z"}
 ```
 
+Create up to 100 records atomically with `POST /records/bulk` (requires `records:write`):
+
+```sh
+curl -i -X POST "${ATLAS_BASE_URL}/records/bulk" \
+  -H "Authorization: Bearer ${ATLAS_API_KEY}" \
+  -H "Content-Type: application/json" \
+  --data '{"records":[{"name":"Ada Lovelace","email":"ada@example.com"},{"name":"Grace Hopper","email":"grace@example.com"}]}'
+```
+
+The response is `201 Created` with a `records` array in request order. The batch is all-or-nothing: an invalid field, an email repeated within the batch, or an email that already exists returns `400 invalid_record` or `409 duplicate_record` and creates nothing. Each record still gets its own `record.created` audit event and webhook event. A batch must contain 1–100 records, and the request body is limited to 1 MiB.
+
 Retrieve the record using `GET /records/{id}` (requires `records:read`). IDs must be positive base-10 integers without leading zeroes. Email validation requires a valid address with a multi-label domain; the service rejects display-name syntax and malformed domain labels.
 
 List and search records with `GET /records` (requires `records:read`). Results are ordered by creation time and ID. The default order is newest first, and `limit` defaults to 50 with a maximum of 200.
