@@ -453,6 +453,29 @@ func TestAPIRouteContract(t *testing.T) {
 	if err := json.Unmarshal(createKey.Body.Bytes(), &provisioned); err != nil || provisioned.ID < 1 || provisioned.APIKey == "" {
 		t.Fatalf("POST /api-keys response invalid: err=%v", err)
 	}
+	futureExpiry := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	expirySet := request(http.MethodPatch, fmt.Sprintf("/api-keys/%d/expiry", provisioned.ID), adminToken, fmt.Sprintf(`{"expires_at":%q}`, futureExpiry.Format(time.RFC3339)))
+	if expirySet.Code != http.StatusOK {
+		t.Fatalf("PATCH /api-keys/{id}/expiry = %d %s", expirySet.Code, expirySet.Body)
+	}
+	var expiryMetadata auth.KeyMetadata
+	if err := json.Unmarshal(expirySet.Body.Bytes(), &expiryMetadata); err != nil || expiryMetadata.ExpiresAt == nil || !expiryMetadata.ExpiresAt.Equal(futureExpiry) {
+		t.Fatalf("expiry response invalid: err=%v expiry=%v", err, expiryMetadata.ExpiresAt)
+	}
+	expiryCleared := request(http.MethodPatch, fmt.Sprintf("/api-keys/%d/expiry", provisioned.ID), adminToken, `{"expires_at":null}`)
+	if expiryCleared.Code != http.StatusOK {
+		t.Fatalf("clear /api-keys/{id}/expiry = %d %s", expiryCleared.Code, expiryCleared.Body)
+	}
+	if err := json.Unmarshal(expiryCleared.Body.Bytes(), &expiryMetadata); err != nil || expiryMetadata.ExpiresAt != nil {
+		t.Fatalf("cleared expiry response invalid: err=%v expiry=%v", err, expiryMetadata.ExpiresAt)
+	}
+	assertError(request(http.MethodPatch, fmt.Sprintf("/api-keys/%d/expiry", provisioned.ID), adminToken, `{"expires_at":"2020-01-01T00:00:00Z"}`), http.StatusBadRequest, "invalid_expiry")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/api-keys/%d/expiry", provisioned.ID), adminToken, `{}`), http.StatusBadRequest, "invalid_json")
+	expiryMethod := request(http.MethodGet, fmt.Sprintf("/api-keys/%d/expiry", provisioned.ID), adminToken, "")
+	assertError(expiryMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if expiryMethod.Header().Get("Allow") != http.MethodPatch {
+		t.Errorf("GET /api-keys/{id}/expiry Allow = %q, want PATCH", expiryMethod.Header().Get("Allow"))
+	}
 	keyPathMethod := request(http.MethodGet, fmt.Sprintf("/api-keys/%d", provisioned.ID), adminToken, "")
 	assertError(keyPathMethod, http.StatusMethodNotAllowed, "method_not_allowed")
 	if keyPathMethod.Header().Get("Allow") != "PATCH, DELETE" {
@@ -470,6 +493,7 @@ func TestAPIRouteContract(t *testing.T) {
 	if deleted.Code != http.StatusOK || !strings.Contains(deleted.Body.String(), `"revoked_at"`) {
 		t.Fatalf("DELETE /api-keys/{id} = %d", deleted.Code)
 	}
+	assertError(request(http.MethodPatch, fmt.Sprintf("/api-keys/%d/expiry", provisioned.ID), adminToken, `{"expires_at":null}`), http.StatusConflict, "api_key_inactive")
 	revokedKeys := request(http.MethodGet, "/api-keys?status=revoked", adminToken, "")
 	if revokedKeys.Code != http.StatusOK {
 		t.Fatalf("GET /api-keys?status=revoked = %d", revokedKeys.Code)

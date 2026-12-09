@@ -384,6 +384,50 @@ func (s *KeyStore) ChangeKeyRole(ctx context.Context, id int64, role auth.Role, 
 	return metadata, nil
 }
 
+func (s *KeyStore) UpdateKeyExpiry(ctx context.Context, id int64, expiresAt *time.Time, actor *int64) (auth.KeyMetadata, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return auth.KeyMetadata{}, fmt.Errorf("%w: %v", auth.ErrKeyStorageUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var revokedAt, currentExpiry pgtype.Timestamptz
+	err = tx.QueryRow(ctx, `SELECT revoked_at, expires_at FROM atlas_api_keys WHERE id = $1 FOR UPDATE`, id).
+		Scan(&revokedAt, &currentExpiry)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return auth.KeyMetadata{}, auth.ErrKeyNotFound
+	}
+	if err != nil {
+		return auth.KeyMetadata{}, fmt.Errorf("%w: %v", auth.ErrKeyStorageUnavailable, err)
+	}
+	if revokedAt.Valid || (currentExpiry.Valid && !currentExpiry.Time.After(time.Now().UTC())) {
+		return auth.KeyMetadata{}, auth.ErrKeyInactive
+	}
+	if expiresAt != nil && !expiresAt.After(time.Now().UTC()) {
+		return auth.KeyMetadata{}, auth.ErrInvalidExpiry
+	}
+
+	details := map[string]string{"expires_at": "none"}
+	var expiryArg any
+	if expiresAt != nil {
+		value := expiresAt.UTC()
+		expiryArg = value
+		details["expires_at"] = value.Format(time.RFC3339Nano)
+	}
+	metadata, err := scanKeyMetadata(tx.QueryRow(ctx, `UPDATE atlas_api_keys SET expires_at = $2
+		WHERE id = $1 RETURNING `+keyMetadataColumns, id, expiryArg))
+	if err != nil {
+		return auth.KeyMetadata{}, fmt.Errorf("%w: %v", auth.ErrKeyStorageUnavailable, err)
+	}
+	if err := insertAuditEvent(ctx, tx, audit.Event{ActorKeyID: actor, Action: "api_key.expiry_changed", ResourceType: "api_key", ResourceID: &metadata.ID, Details: details}); err != nil {
+		return auth.KeyMetadata{}, fmt.Errorf("%w: %v", auth.ErrKeyStorageUnavailable, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return auth.KeyMetadata{}, fmt.Errorf("%w: %v", auth.ErrKeyStorageUnavailable, err)
+	}
+	return metadata, nil
+}
+
 func (s *KeyStore) ListRoles(ctx context.Context) ([]auth.RoleInfo, error) {
 	rows, err := s.pool.Query(ctx, `SELECT role_name, description, permissions FROM atlas_roles ORDER BY role_name`)
 	if err != nil {
