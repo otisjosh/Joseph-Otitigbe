@@ -59,6 +59,87 @@ paths:
                   code: not_ready
                   message: service is temporarily unavailable
   /records:
+    get:
+      operationId: listRecords
+      summary: List and search records
+      description: Requires the records:read permission. Results are ordered by creation time and ID. Cursors are opaque and should be reused with the same filters and order.
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive substring matched against name or email.
+          schema:
+            type: string
+            maxLength: 200
+        - name: name
+          in: query
+          description: Case-insensitive substring matched against the record name.
+          schema:
+            type: string
+            maxLength: 200
+        - name: email
+          in: query
+          description: Case-insensitive substring matched against the record email.
+          schema:
+            type: string
+            maxLength: 200
+        - name: created_after
+          in: query
+          description: Inclusive lower bound on record creation time.
+          schema:
+            type: string
+            format: date-time
+        - name: created_before
+          in: query
+          description: Inclusive upper bound on record creation time.
+          schema:
+            type: string
+            format: date-time
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: cursor
+          in: query
+          description: Opaque next_cursor value from a previous list response.
+          schema:
+            type: string
+        - name: order
+          in: query
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: desc
+      responses:
+        '200':
+          description: A page of records.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordPage'
+              example:
+                records:
+                  - id: 42
+                    name: Ada Lovelace
+                    email: ada@example.com
+                    created_at: '2026-01-01T12:00:00Z'
+                next_cursor: eyJjcmVhdGVkX2F0IjoiMjAyNi0wMS0wMVQxMjowMDowMFoiLCJpZCI6NDJ9
+        '400':
+          description: Invalid query parameters (invalid_query, invalid_limit, invalid_cursor, invalid_order, invalid_timestamp, or invalid_time_range).
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
     post:
       operationId: createRecord
       summary: Create a record
@@ -86,6 +167,7 @@ paths:
                 id: 42
                 name: Ada Lovelace
                 email: ada@example.com
+                created_at: '2026-01-01T12:00:00Z'
         '400':
           description: Invalid JSON or invalid record fields (invalid_json or invalid_record).
           $ref: '#/components/responses/BadRequest'
@@ -141,6 +223,7 @@ paths:
                 id: 42
                 name: Ada Lovelace
                 email: ada@example.com
+                created_at: '2026-01-01T12:00:00Z'
         '400':
           description: The ID is malformed, non-positive, or outside the supported int64 range.
           $ref: '#/components/responses/BadRequest'
@@ -659,7 +742,7 @@ components:
     Record:
       type: object
       additionalProperties: false
-      required: [id, name, email]
+      required: [id, name, email, created_at]
       properties:
         id:
           type: integer
@@ -670,6 +753,21 @@ components:
         email:
           type: string
           format: email
+        created_at:
+          type: string
+          format: date-time
+    RecordPage:
+      type: object
+      additionalProperties: false
+      required: [records]
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        next_cursor:
+          type: string
+          description: Opaque cursor for the next page. Absent when no more results exist.
     APIKeyInput:
       type: object
       additionalProperties: false

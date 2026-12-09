@@ -56,6 +56,16 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if !hasRequestID || !hasOutcome {
 		t.Fatalf("audit metadata columns present = request_id:%t outcome:%t, want both true", hasRequestID, hasOutcome)
 	}
+	var hasPaginationIndex bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname = 'atlas_records_created_at_id_idx'
+	)`).Scan(&hasPaginationIndex); err != nil {
+		t.Fatalf("inspect records pagination index: %v", err)
+	}
+	if !hasPaginationIndex {
+		t.Fatal("records pagination index is missing")
+	}
 }
 
 func TestRepositoryPersistsRetrievesAndEnforcesUniqueEmail(t *testing.T) {
@@ -103,6 +113,10 @@ func TestDatabaseAndMigrationFailuresAreReturned(t *testing.T) {
 	_, err = NewStore(pool).Get(ctx, 1)
 	if !errors.Is(err, records.ErrUnavailable) {
 		t.Fatalf("Get() error = %v, want records.ErrUnavailable", err)
+	}
+	_, err = NewStore(pool).List(ctx, records.ListOptions{})
+	if !errors.Is(err, records.ErrUnavailable) {
+		t.Fatalf("List() error = %v, want records.ErrUnavailable", err)
 	}
 }
 

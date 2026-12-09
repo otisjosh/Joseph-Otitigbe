@@ -119,7 +119,7 @@ func TestAPIRouteContract(t *testing.T) {
 		}
 		var payload struct {
 			Error struct {
-				Code string `json:"code"`
+				Code    string `json:"code"`
 				Message string `json:"message"`
 			} `json:"error"`
 		}
@@ -198,16 +198,46 @@ func TestAPIRouteContract(t *testing.T) {
 	if err := json.Unmarshal(gotResponse.Body.Bytes(), &got); err != nil || got.ID != created.ID || got.Email != created.Email {
 		t.Fatalf("GET /records/{id} response invalid: err=%v", err)
 	}
+	secondResponse := request(http.MethodPost, "/records", writerToken, `{"name":"Contract Record Two","email":"contract-two@example.test"}`)
+	if secondResponse.Code != http.StatusCreated {
+		t.Fatalf("second POST /records = %d, want 201", secondResponse.Code)
+	}
+	var second records.Record
+	if err := json.Unmarshal(secondResponse.Body.Bytes(), &second); err != nil || second.ID <= created.ID {
+		t.Fatalf("second POST /records response invalid: err=%v", err)
+	}
 	assertError(request(http.MethodPost, "/records", readerToken, recordBody), http.StatusForbidden, "permission_denied")
 	assertError(request(http.MethodPost, "/records", writerToken, "{"), http.StatusBadRequest, "invalid_json")
 	assertError(request(http.MethodPost, "/records", writerToken, `{"name":"No Email","email":"bad"}`), http.StatusBadRequest, "invalid_record")
 	assertError(request(http.MethodPost, "/records", writerToken, recordBody), http.StatusConflict, "duplicate_record")
 	assertError(request(http.MethodGet, "/records/not-an-id", readerToken, ""), http.StatusBadRequest, "invalid_record_id")
 	assertError(request(http.MethodGet, "/records/999999999", readerToken, ""), http.StatusNotFound, "not_found")
-	recordMethod := request(http.MethodGet, "/records", writerToken, "")
+	assertError(request(http.MethodGet, "/records", "", ""), http.StatusUnauthorized, "authentication_required")
+	listResponse := request(http.MethodGet, "/records?limit=1", readerToken, "")
+	if listResponse.Code != http.StatusOK {
+		t.Fatalf("GET /records = %d, want 200", listResponse.Code)
+	}
+	var listPage struct {
+		Records    []records.Record `json:"records"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(listResponse.Body.Bytes(), &listPage); err != nil || len(listPage.Records) != 1 || listPage.Records[0].ID != second.ID || listPage.NextCursor == "" {
+		t.Fatalf("GET /records response invalid: err=%v page=%+v", err, listPage)
+	}
+	nextList := request(http.MethodGet, "/records?limit=1&cursor="+listPage.NextCursor, readerToken, "")
+	var nextListPage struct {
+		Records    []records.Record `json:"records"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	if nextList.Code != http.StatusOK || json.Unmarshal(nextList.Body.Bytes(), &nextListPage) != nil || len(nextListPage.Records) != 1 || nextListPage.Records[0].ID != created.ID || nextListPage.NextCursor != "" {
+		t.Fatalf("GET /records cursor response invalid: status=%d page=%+v", nextList.Code, nextListPage)
+	}
+	assertError(request(http.MethodGet, "/records?limit=0", readerToken, ""), http.StatusBadRequest, "invalid_limit")
+	assertError(request(http.MethodGet, "/records?cursor=bad", readerToken, ""), http.StatusBadRequest, "invalid_cursor")
+	recordMethod := request(http.MethodPut, "/records", writerToken, "")
 	assertError(recordMethod, http.StatusMethodNotAllowed, "method_not_allowed")
-	if recordMethod.Header().Get("Allow") != http.MethodPost {
-		t.Errorf("GET /records Allow = %q, want POST", recordMethod.Header().Get("Allow"))
+	if recordMethod.Header().Get("Allow") != "GET, POST" {
+		t.Errorf("PUT /records Allow = %q, want GET, POST", recordMethod.Header().Get("Allow"))
 	}
 
 	createKey := request(http.MethodPost, "/api-keys", adminToken, `{"name":"contract-managed","role":"reader"}`)
@@ -244,12 +274,16 @@ func TestAPIRouteContract(t *testing.T) {
 	if auditPage.Code != http.StatusOK {
 		t.Fatalf("GET /audit-logs = %d, want 200", auditPage.Code)
 	}
-	var page struct { Events []audit.Event `json:"events"` }
+	var page struct {
+		Events []audit.Event `json:"events"`
+	}
 	if err := json.Unmarshal(auditPage.Body.Bytes(), &page); err != nil || len(page.Events) != 1 {
 		t.Fatalf("audit page invalid: err=%v count=%d", err, len(page.Events))
 	}
 	nextPage := request(http.MethodGet, fmt.Sprintf("/audit-logs?limit=1&before_id=%d", page.Events[0].ID), adminToken, "")
-	var next struct { Events []audit.Event `json:"events"` }
+	var next struct {
+		Events []audit.Event `json:"events"`
+	}
 	if nextPage.Code != http.StatusOK || json.Unmarshal(nextPage.Body.Bytes(), &next) != nil || len(next.Events) != 1 || next.Events[0].ID >= page.Events[0].ID {
 		t.Fatalf("exclusive audit cursor behavior incorrect: status=%d events=%d", nextPage.Code, len(next.Events))
 	}

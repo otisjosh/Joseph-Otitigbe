@@ -109,6 +109,7 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 - `GET /healthz` is a public liveness probe and does not query PostgreSQL.
 - `GET /readyz` is a public readiness probe with a two-second PostgreSQL ping timeout.
 - Every request receives a generated `X-Request-ID` response header.
+- `GET /records` supports case-insensitive search and filters, ascending or descending creation-time order, and opaque cursor pagination.
 - Structured JSON logs include method, route template, status, duration, and request ID. Logs exclude raw paths, query strings, headers, request bodies, credentials, API keys, and record fields.
 
 All routes except the two public probes require a bearer API key. Reader keys retrieve records; writer keys retrieve and create records; admins manage API keys, built-in roles, and audit logs. Permissions are predefined. The last active administrator cannot be revoked or downgraded. Admins can rotate keys with `POST /api-keys/{id}/rotate`; rotation atomically creates a new one-time credential and revokes its source key. The role and expiry are inherited unless explicitly replaced, and an expiry is never silently removed.

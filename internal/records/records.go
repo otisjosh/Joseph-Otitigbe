@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const maxRequestBody = 1 << 20
@@ -22,14 +23,16 @@ var (
 )
 
 type Record struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
+	ID        int64     `json:"id"`
+	Name      string    `json:"name"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 type Repository interface {
 	Create(ctx context.Context, name, email string) (Record, error)
 	Get(ctx context.Context, id int64) (Record, error)
+	List(ctx context.Context, options ListOptions) (ListResult, error)
 }
 
 type Store struct {
@@ -37,10 +40,11 @@ type Store struct {
 	nextID  int64
 	records map[int64]Record
 	emails  map[string]int64
+	now     func() time.Time
 }
 
 func NewStore() *Store {
-	return &Store{nextID: 1, records: make(map[int64]Record), emails: make(map[string]int64)}
+	return &Store{nextID: 1, records: make(map[int64]Record), emails: make(map[string]int64), now: time.Now}
 }
 
 func normalizeEmail(email string) string {
@@ -103,7 +107,7 @@ func (s *Store) Create(ctx context.Context, name, email string) (Record, error) 
 	if _, exists := s.emails[key]; exists {
 		return Record{}, ErrDuplicate
 	}
-	record := Record{ID: s.nextID, Name: name, Email: email}
+	record := Record{ID: s.nextID, Name: name, Email: email, CreatedAt: s.now().UTC()}
 	s.nextID++
 	s.records[record.ID] = record
 	s.emails[key] = record.ID
@@ -140,11 +144,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 	case r.URL.Path == "/records":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w, http.MethodPost)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			h.listRecords(w, r)
+		case http.MethodPost:
+			h.createRecord(w, r)
+		default:
+			methodNotAllowed(w, "GET, POST")
 		}
-		h.createRecord(w, r)
 	case strings.HasPrefix(r.URL.Path, "/records/"):
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)

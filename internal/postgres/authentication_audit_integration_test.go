@@ -18,7 +18,7 @@ import (
 )
 
 func TestAuthenticationAuditRecordsBoundedOutcomesWithoutSecrets(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 

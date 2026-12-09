@@ -57,10 +57,39 @@ Request body:
 A successful response is `201 Created`:
 
 ```json
-{"id":42,"name":"Ada Lovelace","email":"ada@example.com"}
+{"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z"}
 ```
 
 Retrieve the record using `GET /records/{id}` (requires `records:read`). IDs must be positive base-10 integers without leading zeroes. Email validation requires a valid address with a multi-label domain; the service rejects display-name syntax and malformed domain labels.
+
+List and search records with `GET /records` (requires `records:read`). Results are ordered by creation time and ID. The default order is newest first, and `limit` defaults to 50 with a maximum of 200.
+
+| Query parameter | Meaning |
+|---|---|
+| `q` | Case-insensitive substring matched against name or email. |
+| `name` | Case-insensitive substring matched against name. |
+| `email` | Case-insensitive substring matched against email. |
+| `created_after` | Inclusive lower bound on creation time (RFC 3339). |
+| `created_before` | Inclusive upper bound on creation time (RFC 3339). |
+| `limit` | Page size from 1 to 200. |
+| `order` | `asc` or `desc`; defaults to `desc`. |
+| `cursor` | Opaque `next_cursor` value from the previous page. |
+
+```sh
+curl -i -H "Authorization: Bearer ${ATLAS_API_KEY}" \
+  "${ATLAS_BASE_URL}/records?q=ada&limit=2&order=asc"
+```
+
+```json
+{
+  "records": [
+    {"id":42,"name":"Ada Lovelace","email":"ada@example.com","created_at":"2026-01-01T12:00:00Z"}
+  ],
+  "next_cursor": "<opaque cursor>"
+}
+```
+
+Pass `next_cursor` back as `cursor` to fetch the next page. The field is absent when there are no more results. Reuse the same filters and order with a cursor; changing them can produce an inconsistent page. Invalid query parameters return `400 Bad Request` with `invalid_query`, `invalid_limit`, `invalid_cursor`, `invalid_order`, `invalid_timestamp`, or `invalid_time_range`.
 
 ## API keys and roles
 

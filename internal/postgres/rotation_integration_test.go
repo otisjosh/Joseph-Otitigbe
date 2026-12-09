@@ -15,7 +15,7 @@ import (
 )
 
 func TestAPIKeyRotationIsAtomicPreservesMetadataAndAudits(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	store := NewKeyStore(pool)
@@ -69,7 +69,7 @@ func TestAPIKeyRotationIsAtomicPreservesMetadataAndAudits(t *testing.T) {
 }
 
 func TestAPIKeyRotationCanExplicitlyChangeRoleAndExpiry(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	manager := auth.NewKeyManager(NewKeyStore(pool))
@@ -88,7 +88,7 @@ func TestAPIKeyRotationCanExplicitlyChangeRoleAndExpiry(t *testing.T) {
 }
 
 func TestAPIKeyRotationRejectsExpiredRevokedAndLastAdminDowngrade(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	store := NewKeyStore(pool)
@@ -130,7 +130,7 @@ func TestAPIKeyRotationRejectsExpiredRevokedAndLastAdminDowngrade(t *testing.T) 
 }
 
 func TestAPIKeyRotationAuditFailureRollsBackBothKeys(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	store := NewKeyStore(pool)
@@ -160,7 +160,7 @@ func TestAPIKeyRotationAuditFailureRollsBackBothKeys(t *testing.T) {
 
 
 func TestConcurrentRotationsOfOneKeyCommitOnlyOnce(t *testing.T) {
-	pool := isolatedAuthPool(t)
+	pool := isolatedPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	manager := auth.NewKeyManager(NewKeyStore(pool))
