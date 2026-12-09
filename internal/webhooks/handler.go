@@ -131,6 +131,8 @@ func (h *Handler) manageEndpoint(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case len(parts) == 1 && r.Method == http.MethodGet:
 		h.getEndpoint(w, r, id)
+	case len(parts) == 1 && r.Method == http.MethodPatch:
+		h.updateEndpoint(w, r, id)
 	case len(parts) == 1 && r.Method == http.MethodDelete:
 		h.deleteEndpoint(w, r, id)
 	case len(parts) == 2 && parts[1] == "deliveries" && r.Method == http.MethodGet:
@@ -147,7 +149,7 @@ func (h *Handler) manageEndpoint(w http.ResponseWriter, r *http.Request) {
 		}
 		h.replayDelivery(w, r, id, deliveryID)
 	case len(parts) == 1:
-		methodNotAllowed(w, "GET, DELETE")
+		methodNotAllowed(w, "GET, PATCH, DELETE")
 	case len(parts) == 2 && parts[1] == "deliveries":
 		methodNotAllowed(w, http.MethodGet)
 	default:
@@ -157,6 +159,60 @@ func (h *Handler) manageEndpoint(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) getEndpoint(w http.ResponseWriter, r *http.Request, id int64) {
 	endpoint, err := h.store.GetEndpoint(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, endpoint)
+}
+
+func (h *Handler) updateEndpoint(w http.ResponseWriter, r *http.Request, id int64) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var input struct {
+		Name       *string   `json:"name"`
+		URL        *string   `json:"url"`
+		EventTypes *[]string `json:"event_types"`
+		Active     *bool     `json:"active"`
+	}
+	if err := decoder.Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain at least one webhook endpoint field")
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_json", "request must contain exactly one JSON object")
+		return
+	}
+
+	update := EndpointUpdate{Name: input.Name, URL: input.URL, Active: input.Active}
+	if input.EventTypes != nil {
+		update.EventTypes = *input.EventTypes
+	}
+	validated, target, err := ValidateEndpointUpdate(update)
+	switch {
+	case errors.Is(err, ErrInvalidEventType):
+		writeError(w, http.StatusBadRequest, "invalid_event_type", "event_types must contain supported event types")
+		return
+	case err != nil:
+		writeError(w, http.StatusBadRequest, "invalid_webhook", "name, URL, event types, or active status is invalid")
+		return
+	}
+	if target != nil {
+		if err := h.validate(r.Context(), target); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_webhook_url", "webhook URL must target a public HTTP or HTTPS address")
+			return
+		}
+	}
+
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication_required", "an administrator API key is required")
+		return
+	}
+	actorID := principal.KeyID
+	endpoint, err := h.store.UpdateEndpoint(r.Context(), id, validated, &actorID)
 	if err != nil {
 		writeStoreError(w, err)
 		return

@@ -84,6 +84,53 @@ func TestValidateEndpointInput(t *testing.T) {
 	}
 }
 
+func TestValidateEndpointUpdate(t *testing.T) {
+	name := "  Billing  "
+	rawURL := " https://example.com/hooks "
+	events := []string{EventRecordCreated, EventRecordCreated}
+	active := false
+	update, target, err := ValidateEndpointUpdate(EndpointUpdate{
+		Name:       &name,
+		URL:        &rawURL,
+		EventTypes: events,
+		Active:     &active,
+	})
+	if err != nil {
+		t.Fatalf("ValidateEndpointUpdate() error = %v", err)
+	}
+	if update.Name == nil || *update.Name != "Billing" {
+		t.Fatalf("validated name = %v, want Billing", update.Name)
+	}
+	if target == nil || target.Host != "example.com" {
+		t.Fatalf("target = %+v, want example.com", target)
+	}
+	if update.URL == nil || *update.URL != "https://example.com/hooks" {
+		t.Fatalf("validated URL = %v, want normalized URL", update.URL)
+	}
+	if len(update.EventTypes) != 1 || update.EventTypes[0] != EventRecordCreated {
+		t.Fatalf("validated events = %v, want one deduplicated event", update.EventTypes)
+	}
+	if update.Active == nil || *update.Active {
+		t.Fatalf("validated active = %v, want false", update.Active)
+	}
+
+	if _, _, err := ValidateEndpointUpdate(EndpointUpdate{}); !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("empty update error = %v, want ErrInvalidEndpoint", err)
+	}
+	empty := ""
+	if _, _, err := ValidateEndpointUpdate(EndpointUpdate{Name: &empty}); !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("empty name error = %v, want ErrInvalidEndpoint", err)
+	}
+	badURL := "ftp://example.com"
+	if _, _, err := ValidateEndpointUpdate(EndpointUpdate{URL: &badURL}); !errors.Is(err, ErrInvalidEndpoint) {
+		t.Fatalf("bad URL error = %v, want ErrInvalidEndpoint", err)
+	}
+	badEvents := []string{"record.archived"}
+	if _, _, err := ValidateEndpointUpdate(EndpointUpdate{EventTypes: badEvents}); !errors.Is(err, ErrInvalidEventType) {
+		t.Fatalf("bad events error = %v, want ErrInvalidEventType", err)
+	}
+}
+
 func TestSignIsStableAndDetectsTampering(t *testing.T) {
 	secret := "top-secret"
 	timestamp := time.Unix(1700000000, 0)

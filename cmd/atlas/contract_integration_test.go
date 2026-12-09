@@ -297,6 +297,26 @@ func TestAPIRouteContract(t *testing.T) {
 	if webhookGet.Code != http.StatusOK {
 		t.Fatalf("GET /webhooks/{id} = %d, want 200", webhookGet.Code)
 	}
+	webhookPatch := request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken,
+		`{"name":"contract-updated","event_types":["record.created","record.updated"]}`)
+	if webhookPatch.Code != http.StatusOK {
+		t.Fatalf("PATCH /webhooks/{id} = %d body=%s, want 200", webhookPatch.Code, webhookPatch.Body.String())
+	}
+	var patchedWebhook webhooks.Endpoint
+	if err := json.Unmarshal(webhookPatch.Body.Bytes(), &patchedWebhook); err != nil || patchedWebhook.Name != "contract-updated" || len(patchedWebhook.EventTypes) != 2 || patchedWebhook.UpdatedAt.IsZero() {
+		t.Fatalf("PATCH /webhooks/{id} response invalid: err=%v endpoint=%+v", err, patchedWebhook)
+	}
+	assertError(request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{}`), http.StatusBadRequest, "invalid_webhook")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{"event_types":["record.archived"]}`), http.StatusBadRequest, "invalid_event_type")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{"url":"http://127.0.0.1/hooks"}`), http.StatusBadRequest, "invalid_webhook_url")
+	assertError(request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{"name":"contract","extra":1}`), http.StatusBadRequest, "invalid_json")
+	assertError(request(http.MethodPatch, "/webhooks/bad-id", adminToken, `{"name":"contract"}`), http.StatusBadRequest, "invalid_webhook_id")
+	assertError(request(http.MethodPatch, "/webhooks/999999999", adminToken, `{"name":"contract"}`), http.StatusNotFound, "webhook_not_found")
+	webhookPatchMethod := request(http.MethodPut, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
+	assertError(webhookPatchMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if webhookPatchMethod.Header().Get("Allow") != "GET, PATCH, DELETE" {
+		t.Errorf("PUT /webhooks/{id} Allow = %q, want GET, PATCH, DELETE", webhookPatchMethod.Header().Get("Allow"))
+	}
 	deliveriesResponse := request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=1", webhookEndpoint.ID), adminToken, "")
 	if deliveriesResponse.Code != http.StatusOK {
 		t.Fatalf("GET /webhooks/{id}/deliveries = %d, want 200", deliveriesResponse.Code)
@@ -352,6 +372,22 @@ func TestAPIRouteContract(t *testing.T) {
 		}
 	}
 	assertError(request(http.MethodPost, replayPath, adminToken, ""), http.StatusConflict, "webhook_inactive")
+	reactivated := request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{"active":true}`)
+	if reactivated.Code != http.StatusOK {
+		t.Fatalf("PATCH /webhooks/{id} reactivate = %d body=%s, want 200", reactivated.Code, reactivated.Body.String())
+	}
+	var reactivatedEndpoint webhooks.Endpoint
+	if err := json.Unmarshal(reactivated.Body.Bytes(), &reactivatedEndpoint); err != nil || !reactivatedEndpoint.Active {
+		t.Fatalf("reactivated endpoint invalid: err=%v endpoint=%+v", err, reactivatedEndpoint)
+	}
+	deactivated := request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{"active":false}`)
+	if deactivated.Code != http.StatusOK {
+		t.Fatalf("PATCH /webhooks/{id} deactivate = %d body=%s, want 200", deactivated.Code, deactivated.Body.String())
+	}
+	var deactivatedEndpoint webhooks.Endpoint
+	if err := json.Unmarshal(deactivated.Body.Bytes(), &deactivatedEndpoint); err != nil || deactivatedEndpoint.Active {
+		t.Fatalf("deactivated endpoint invalid: err=%v endpoint=%+v", err, deactivatedEndpoint)
+	}
 	assertError(request(http.MethodGet, "/webhooks/999999999", adminToken, ""), http.StatusNotFound, "webhook_not_found")
 	assertError(request(http.MethodGet, "/webhooks/bad-id", adminToken, ""), http.StatusBadRequest, "invalid_webhook_id")
 	assertError(request(http.MethodGet, fmt.Sprintf("/webhooks/%d/deliveries?limit=0", webhookEndpoint.ID), adminToken, ""), http.StatusBadRequest, "invalid_limit")
