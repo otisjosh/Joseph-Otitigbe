@@ -17,6 +17,7 @@ import (
 
 	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/observability"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 type Role string
@@ -287,32 +288,40 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 	return principal, ok
 }
 
+type ClientIPResolver interface {
+	Resolve(*http.Request) security.ClientIP
+}
+
 type RequestLimiter interface {
-	AllowRemoteAddr(remoteAddr string, w http.ResponseWriter) bool
+	AllowClientIP(clientIP security.ClientIP, w http.ResponseWriter) bool
 	AllowAPIKey(id int64, w http.ResponseWriter) bool
 }
 
 func Middleware(store KeyStore, next http.Handler) http.Handler {
-	return MiddlewareWithLimiterAndAuditor(store, next, nil, nil)
+	return MiddlewareWithLimiterAndAuditorAndClientIP(store, next, nil, nil, nil)
 }
 
 func MiddlewareWithLimiter(store KeyStore, next http.Handler, limiter RequestLimiter) http.Handler {
-	return MiddlewareWithLimiterAndAuditor(store, next, limiter, nil)
+	return MiddlewareWithLimiterAndAuditorAndClientIP(store, next, limiter, nil, nil)
 }
 
 func MiddlewareWithAuditor(store KeyStore, next http.Handler, auditor AuthenticationAuditor) http.Handler {
-	return MiddlewareWithLimiterAndAuditor(store, next, nil, auditor)
+	return MiddlewareWithLimiterAndAuditorAndClientIP(store, next, nil, auditor, nil)
 }
 
 func MiddlewareWithLimiterAndAuditor(store KeyStore, next http.Handler, limiter RequestLimiter, auditor AuthenticationAuditor) http.Handler {
-	return middlewareWithClockAndAuditor(store, next, limiter, auditor, time.Now)
+	return MiddlewareWithLimiterAndAuditorAndClientIP(store, next, limiter, auditor, nil)
+}
+
+func MiddlewareWithLimiterAndAuditorAndClientIP(store KeyStore, next http.Handler, limiter RequestLimiter, auditor AuthenticationAuditor, clientIPResolver ClientIPResolver) http.Handler {
+	return middlewareWithClockAndAuditor(store, next, limiter, auditor, clientIPResolver, time.Now)
 }
 
 func middlewareWithClock(store KeyStore, next http.Handler, limiter RequestLimiter, now func() time.Time) http.Handler {
-	return middlewareWithClockAndAuditor(store, next, limiter, nil, now)
+	return middlewareWithClockAndAuditor(store, next, limiter, nil, nil, now)
 }
 
-func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter RequestLimiter, auditor AuthenticationAuditor, now func() time.Time) http.Handler {
+func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter RequestLimiter, auditor AuthenticationAuditor, clientIPResolver ClientIPResolver, now func() time.Time) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			next.ServeHTTP(w, r)
@@ -323,7 +332,8 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 			next.ServeHTTP(w, r)
 			return
 		}
-		if limiter != nil && !limiter.AllowRemoteAddr(r.RemoteAddr, w) {
+		resolvedClientIP := resolveClientIP(r, clientIPResolver)
+		if limiter != nil && !limiter.AllowClientIP(resolvedClientIP, w) {
 			return
 		}
 		recordAuth := func(outcome, reason string, actorKeyID *int64) bool {
@@ -331,7 +341,7 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 				return true
 			}
 			requestID, _ := observability.RequestIDFromContext(r.Context())
-			identity := authenticationIdentity(r.RemoteAddr, actorKeyID)
+			identity := authenticationIdentity(resolvedClientIP, actorKeyID)
 			if err := auditor.RecordAuthentication(r.Context(), outcome, reason, requestID, actorKeyID, identity); err != nil {
 				writeError(w, http.StatusServiceUnavailable, "authentication_unavailable", "authentication is temporarily unavailable")
 				return false
@@ -405,6 +415,13 @@ func middlewareWithClockAndAuditor(store KeyStore, next http.Handler, limiter Re
 		ctx := ContextWithPrincipal(r.Context(), principal)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func resolveClientIP(r *http.Request, resolver ClientIPResolver) security.ClientIP {
+	if resolver != nil {
+		return resolver.Resolve(r)
+	}
+	return security.DirectClientIP(r.RemoteAddr)
 }
 
 func RequiredPermission(method, path string) (Permission, bool) {

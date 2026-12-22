@@ -3,9 +3,9 @@ package security
 import (
 	"crypto/tls"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -214,20 +214,22 @@ func TestHeadersIgnoresUntrustedForwardedProto(t *testing.T) {
 
 func testHTTPSConfig(t *testing.T) HTTPSConfig {
 	t.Helper()
+	trusted := []netip.Prefix{mustPrefix(t, "192.0.2.0/24")}
 	return HTTPSConfig{
 		Require:        true,
 		PublicURL:      mustURL(t, "https://atlas.example.test"),
-		TrustedProxies: []*net.IPNet{mustNetwork(t, "192.0.2.0/24")},
+		TrustedProxies: trusted,
+		clientIP:       NewClientIPResolver(trusted),
 	}
 }
 
-func mustNetwork(t *testing.T, raw string) *net.IPNet {
+func mustPrefix(t *testing.T, raw string) netip.Prefix {
 	t.Helper()
-	_, network, err := net.ParseCIDR(raw)
+	prefix, err := netip.ParsePrefix(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return network
+	return prefix
 }
 
 func mustURL(t *testing.T, raw string) *url.URL {

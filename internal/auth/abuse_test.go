@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/otisjosh/Joseph-Otitigbe/internal/ratelimit"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 func TestProtectedEndpointAuthorizationMatrix(t *testing.T) {
@@ -162,6 +165,109 @@ func TestSourceAndAPIKeyLimitsAreAppliedAtAuthenticationBoundary(t *testing.T) {
 		if want == http.StatusTooManyRequests && !strings.Contains(response.Body.String(), "rate_limited") {
 			t.Fatalf("per-key response body = %q, want rate_limited", response.Body.String())
 		}
+	}
+}
+
+func TestTrustedForwardedClientIPDrivesSourceLimit(t *testing.T) {
+	store := newMemoryKeyStore()
+	config := ratelimit.DefaultConfig()
+	config.RequestsPerIP = 1
+	config.RequestsPerAPIKey = 0
+	config.Window = time.Minute
+	sourceLimiter, err := ratelimit.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := security.NewClientIPResolver([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")})
+	handler := MiddlewareWithLimiterAndAuditorAndClientIP(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), sourceLimiter, nil, resolver)
+
+	request := func(remoteAddr, xff string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/records/1", nil)
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("X-Forwarded-For", xff)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+
+	if got := request("10.0.0.9:1234", "203.0.113.1").Code; got != http.StatusUnauthorized {
+		t.Fatalf("first client status = %d, want 401", got)
+	}
+	if got := request("10.0.0.9:4321", "203.0.113.2").Code; got != http.StatusUnauthorized {
+		t.Fatalf("second client status = %d, want 401", got)
+	}
+	if got := request("10.0.0.9:5678", "203.0.113.1").Code; got != http.StatusTooManyRequests {
+		t.Fatalf("repeated trusted client status = %d, want 429", got)
+	}
+
+	config.RequestsPerIP = 1
+	untrustedLimiter, err := ratelimit.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	untrustedHandler := MiddlewareWithLimiterAndAuditorAndClientIP(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), untrustedLimiter, nil, resolver)
+	untrustedRequest := func(xff string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/records/1", nil)
+		req.RemoteAddr = "198.51.100.9:1234"
+		req.Header.Set("X-Forwarded-For", xff)
+		response := httptest.NewRecorder()
+		untrustedHandler.ServeHTTP(response, req)
+		return response
+	}
+	if got := untrustedRequest("203.0.113.1").Code; got != http.StatusUnauthorized {
+		t.Fatalf("first untrusted status = %d, want 401", got)
+	}
+	if got := untrustedRequest("203.0.113.2").Code; got != http.StatusTooManyRequests {
+		t.Fatalf("changed untrusted XFF status = %d, want shared 429", got)
+	}
+}
+
+func TestFailedAuthenticationSamplingUsesResolvedClientIP(t *testing.T) {
+	store := newMemoryKeyStore()
+	manager := NewKeyManager(store)
+	metadata, token, err := manager.Create(context.Background(), "resolved-client", RoleReader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditor := &recordingAuditor{}
+	resolver := security.NewClientIPResolver([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/24")})
+	handler := MiddlewareWithLimiterAndAuditorAndClientIP(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), nil, auditor, resolver)
+
+	failure := httptest.NewRequest(http.MethodGet, "/records/1", nil)
+	failure.RemoteAddr = "10.0.0.9:1234"
+	failure.Header.Set("X-Forwarded-For", "203.0.113.7")
+	failureResponse := httptest.NewRecorder()
+	handler.ServeHTTP(failureResponse, failure)
+	if failureResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("failure status = %d, want 401", failureResponse.Code)
+	}
+
+	success := httptest.NewRequest(http.MethodGet, "/records/1", nil)
+	success.RemoteAddr = "10.0.0.9:1234"
+	success.Header.Set("X-Forwarded-For", "203.0.113.8")
+	success.Header.Set("Authorization", "Bearer "+token)
+	successResponse := httptest.NewRecorder()
+	handler.ServeHTTP(successResponse, success)
+	if successResponse.Code != http.StatusNoContent {
+		t.Fatalf("success status = %d, want 204", successResponse.Code)
+	}
+
+	calls := auditor.recorded()
+	if len(calls) != 2 {
+		t.Fatalf("auditor calls = %d, want 2", len(calls))
+	}
+	if calls[0].identity != "source:203.0.113.7" {
+		t.Fatalf("failure identity = %q, want resolved client IP", calls[0].identity)
+	}
+	if calls[1].identity != "key:"+strconv.FormatInt(metadata.ID, 10) {
+		t.Fatalf("success identity = %q, want key identity", calls[1].identity)
 	}
 }
 

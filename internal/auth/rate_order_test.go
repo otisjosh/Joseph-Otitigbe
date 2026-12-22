@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 type touchCountingStore struct {
@@ -22,7 +24,7 @@ type keyDecisionLimiter struct {
 	allowKey bool
 }
 
-func (l keyDecisionLimiter) AllowRemoteAddr(string, http.ResponseWriter) bool { return true }
+func (l keyDecisionLimiter) AllowClientIP(security.ClientIP, http.ResponseWriter) bool { return true }
 func (l keyDecisionLimiter) AllowAPIKey(_ int64, w http.ResponseWriter) bool {
 	if l.allowKey {
 		return true
@@ -97,4 +99,3 @@ func TestRevocationAfterLookupStillRejectsBeforeProtectedHandler(t *testing.T) {
 		t.Fatal("revoked key reached protected handler")
 	}
 }
-

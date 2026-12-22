@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otisjosh/Joseph-Otitigbe/internal/postgres"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 func TestLoadDatabaseURLValidatesWithoutExposingInput(t *testing.T) {
@@ -224,8 +225,32 @@ type failingPinger struct{}
 
 func (failingPinger) Ping(context.Context) error { return errors.New("database URL contains password") }
 
+type countingClientIPResolver struct {
+	calls int
+	ip    security.ClientIP
+}
+
+func (r *countingClientIPResolver) Resolve(*http.Request) security.ClientIP {
+	r.calls++
+	return r.ip
+}
+
+func TestRoutesUsesProvidedClientIPResolver(t *testing.T) {
+	resolver := &countingClientIPResolver{ip: security.DirectClientIP("203.0.113.9")}
+	handler := routes(postgres.NewKeyStore(nil), postgres.NewStore(nil), postgres.NewWebhookStore(nil), failingPinger{}, newJSONLogger(io.Discard), nil, nil, resolver)
+	request := httptest.NewRequest(http.MethodGet, "/records", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("response = %d, want 401", response.Code)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("resolver calls = %d, want 1", resolver.calls)
+	}
+}
+
 func TestRoutesKeepHealthLightweightAndReadyzSafe(t *testing.T) {
-	handler := routes(postgres.NewKeyStore(nil), postgres.NewStore(nil), postgres.NewWebhookStore(nil), failingPinger{}, newJSONLogger(io.Discard), nil, nil)
+	handler := routes(postgres.NewKeyStore(nil), postgres.NewStore(nil), postgres.NewWebhookStore(nil), failingPinger{}, newJSONLogger(io.Discard), nil, nil, nil)
 	health := httptest.NewRecorder()
 	handler.ServeHTTP(health, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if health.Code != http.StatusOK || health.Body.Len() != 0 {

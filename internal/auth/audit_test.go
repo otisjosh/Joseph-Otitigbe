@@ -15,6 +15,7 @@ import (
 
 	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/observability"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 type recordedAuthentication struct {
@@ -152,12 +153,12 @@ func TestAuthenticationIdentityUsesKeyOrSourceAddress(t *testing.T) {
 		{"key", "192.0.2.1:1234", &keyID, "key:7"},
 		{"ipv4", "192.0.2.1:1234", nil, "source:192.0.2.1"},
 		{"ipv6", "[2001:db8::1]:443", nil, "source:2001:db8::1"},
-		{"no port", "not-an-address", nil, "source:not-an-address"},
+		{"no port", "not-an-address", nil, "source:unknown"},
 		{"empty", "", nil, "source:unknown"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := authenticationIdentity(test.remoteAddr, test.keyID); got != test.want {
+			if got := authenticationIdentity(security.DirectClientIP(test.remoteAddr), test.keyID); got != test.want {
 				t.Fatalf("authenticationIdentity() = %q, want %q", got, test.want)
 			}
 		})

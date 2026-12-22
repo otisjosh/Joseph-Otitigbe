@@ -3,8 +3,8 @@ package security
 import (
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -13,7 +13,23 @@ import (
 type HTTPSConfig struct {
 	Require        bool
 	PublicURL      *url.URL
-	TrustedProxies []*net.IPNet
+	TrustedProxies []netip.Prefix
+	clientIP       *ClientIPResolver
+}
+
+var directClientIPResolver = NewClientIPResolver(nil)
+
+// ClientIPResolver returns the resolver created while loading this config. A
+// config assembled directly from TrustedProxies still gets a resolver, though
+// production callers use LoadHTTPSConfig so every middleware shares one.
+func (c HTTPSConfig) ClientIPResolver() *ClientIPResolver {
+	if c.clientIP != nil {
+		return c.clientIP
+	}
+	if len(c.TrustedProxies) > 0 {
+		return NewClientIPResolver(c.TrustedProxies)
+	}
+	return directClientIPResolver
 }
 
 func LoadHTTPSConfig(getenv func(string) string) (HTTPSConfig, error) {
@@ -23,14 +39,14 @@ func LoadHTTPSConfig(getenv func(string) string) (HTTPSConfig, error) {
 	}
 	raw := strings.TrimSpace(getenv("ATLAS_REQUIRE_HTTPS"))
 	if raw == "" {
-		return HTTPSConfig{TrustedProxies: trustedProxies}, nil
+		return HTTPSConfig{TrustedProxies: trustedProxies, clientIP: NewClientIPResolver(trustedProxies)}, nil
 	}
 	require, err := strconv.ParseBool(raw)
 	if err != nil {
 		return HTTPSConfig{}, errors.New("ATLAS_REQUIRE_HTTPS must be true or false")
 	}
 	if !require {
-		return HTTPSConfig{TrustedProxies: trustedProxies}, nil
+		return HTTPSConfig{TrustedProxies: trustedProxies, clientIP: NewClientIPResolver(trustedProxies)}, nil
 	}
 
 	rawURL := strings.TrimSpace(getenv("ATLAS_PUBLIC_URL"))
@@ -42,27 +58,7 @@ func LoadHTTPSConfig(getenv func(string) string) (HTTPSConfig, error) {
 		return HTTPSConfig{}, errors.New("ATLAS_PUBLIC_URL must be an https origin without credentials, path, query, or fragment")
 	}
 	publicURL.Path = ""
-	return HTTPSConfig{Require: true, PublicURL: publicURL, TrustedProxies: trustedProxies}, nil
-}
-
-func parseTrustedProxies(raw string) ([]*net.IPNet, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	networks := make([]*net.IPNet, 0, strings.Count(raw, ",")+1)
-	for _, value := range strings.Split(raw, ",") {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			return nil, errors.New("ATLAS_TRUSTED_PROXY_CIDRS must not contain empty entries")
-		}
-		_, network, err := net.ParseCIDR(value)
-		if err != nil {
-			return nil, errors.New("ATLAS_TRUSTED_PROXY_CIDRS must be a comma-separated list of IP networks")
-		}
-		networks = append(networks, network)
-	}
-	return networks, nil
+	return HTTPSConfig{Require: true, PublicURL: publicURL, TrustedProxies: trustedProxies, clientIP: NewClientIPResolver(trustedProxies)}, nil
 }
 
 func RequireHTTPS(config HTTPSConfig, next http.Handler) http.Handler {
@@ -70,7 +66,7 @@ func RequireHTTPS(config HTTPSConfig, next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || requestIsSecure(r, config.TrustedProxies) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || requestIsSecure(r, config.ClientIPResolver()) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -97,40 +93,17 @@ func Headers(config HTTPSConfig, next http.Handler) http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-		if requestIsSecure(r, config.TrustedProxies) {
+		if requestIsSecure(r, config.ClientIPResolver()) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-func requestIsSecure(r *http.Request, trustedProxies []*net.IPNet) bool {
+func requestIsSecure(r *http.Request, resolver *ClientIPResolver) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if !requestFromTrustedProxy(r, trustedProxies) {
-		return false
-	}
-	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
-	return strings.EqualFold(proto, "https")
-}
-
-func requestFromTrustedProxy(r *http.Request, trustedProxies []*net.IPNet) bool {
-	if len(trustedProxies) == 0 {
-		return false
-	}
-	host := strings.TrimSpace(r.RemoteAddr)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	for _, network := range trustedProxies {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
+	proto, ok := resolver.ForwardedProto(r)
+	return ok && proto == "https"
 }
