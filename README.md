@@ -4,7 +4,7 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 
 ## Prerequisites
 
-- Go 1.26.11 or newer.
+- Go 1.26.12 or newer.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - A PostgreSQL database role authorized to create Atlas tables, indexes, and migration metadata.
 
@@ -172,11 +172,11 @@ Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 1
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.
 
-GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab`, pinned to its multi-architecture index digest. The Go 1.26.11 patch release includes the fix for GO-2026-6859 in `net/http`; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
+GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe`, pinned to its multi-architecture index digest. The Go 1.26.12 patch release includes fixes for `net/http` advisories GO-2026-7049, GO-2026-7051, and GO-2026-7052; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
 
 ### Run scans locally
 
-Use Go 1.26.11 or newer and Docker to match CI. Install the same pinned scanner versions, then run:
+Use Go 1.26.12 or newer and Docker to match CI. Install the same pinned scanner versions, then run:
 
 ```sh
 go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
