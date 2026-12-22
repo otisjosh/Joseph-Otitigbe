@@ -31,25 +31,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
       - name: Validate OpenAPI 3.1 specification
         run: npx --yes @redocly/cli@2.76.0 lint docs/openapi.yaml
+      - name: Install admin UI dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Lint admin UI
+        working-directory: web
+        run: npm run lint
+      - name: Build admin UI
+        working-directory: web
+        run: npm run build
+      - name: Test admin UI with coverage
+        working-directory: web
+        run: npm run coverage
+      - name: Verify generated OpenAPI types
+        working-directory: web
+        run: npm run api:check
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.26.12"
           cache: true
       - name: Test
-        run: go test ./...
+        run: go test ./cmd/... ./internal/...
       - name: Race test
-        run: go test -race ./...
+        run: go test -race ./cmd/... ./internal/...
       - name: Test with coverage
-        run: go test -cover ./...
+        run: go test -cover ./cmd/... ./internal/...
       - name: Vet
-        run: go vet ./...
+        run: go vet ./cmd/... ./internal/...
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
       - name: Scan Go dependencies
-        run: govulncheck ./...
+        run: govulncheck ./cmd/... ./internal/...
 
   docker-build:
     name: Docker build
@@ -103,6 +118,7 @@ jobs:
         run: |
           curl --fail --silent --show-error http://127.0.0.1:18080/healthz
           curl --fail --silent --show-error http://127.0.0.1:18080/readyz
+          curl --fail --silent --show-error http://127.0.0.1:18080/admin/ | grep -q '<div id="root">'
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 15)"' | grep -qx t
       - name: Verify PostgreSQL data survives restart
         run: |

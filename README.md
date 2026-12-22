@@ -5,6 +5,7 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 ## Prerequisites
 
 - Go 1.26.12 or newer.
+- Node.js 22.12 or newer with npm 10.9.2 or newer to build the admin dashboard.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - Docker Engine with the Compose v2 plugin for the complete local stack.
 - A PostgreSQL database role authorized to create Atlas tables, indexes, and migration metadata.
@@ -59,6 +60,28 @@ go run ./cmd/atlas
 ```
 
 The server listens on `:8080` by default; set `ATLAS_ADDR` to change it. On SIGINT or SIGTERM, Atlas drains active HTTP requests before closing its PostgreSQL pool.
+
+## Admin dashboard
+
+Atlas serves a React and TypeScript single-page admin dashboard at `/admin/`. The dashboard uses the same API and administrator API keys as the HTTP API. Build its static assets before starting a source checkout:
+
+```sh
+cd web
+npm ci
+npm run build
+cd ..
+go run ./cmd/atlas
+```
+
+Open `http://127.0.0.1:8080/admin/` and sign in with an administrator key. The Docker image builds and embeds the dashboard automatically, so no separate frontend process is required. Set `ATLAS_ADMIN_DIR` only when the built assets live outside the default `web/dist` directory:
+
+```sh
+ATLAS_ADMIN_DIR=/srv/atlas-admin go run ./cmd/atlas
+```
+
+Dashboard credentials are held in memory by default. The login screen offers an explicit per-tab `sessionStorage` option for convenience; Atlas never writes the key to `localStorage`. The dashboard does not retain API-key, API-key-rotation, or webhook-secret response values in query caches or browser storage. Secrets appear only in a temporary modal and are cleared when it closes. Treat `sessionStorage` as readable by scripts on the same origin and use a dedicated, expiring administrator key for the dashboard.
+
+When `ATLAS_REQUIRE_HTTPS=true`, set `ATLAS_PUBLIC_URL` to the public HTTPS origin. Atlas redirects safe GET and HEAD requests to HTTPS and rejects insecure state-changing requests; the dashboard uses relative API paths so it stays on the same origin. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for deployment details.
 
 ## Run the complete stack with Docker Compose
 
@@ -142,7 +165,7 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 - Failed or succeeded webhook deliveries can be replayed with `POST /webhooks/{id}/deliveries/{deliveryID}/replay`; the original event ID and payload are preserved for idempotent consumers.
 - Structured JSON logs include method, route template, status, duration, and request ID. Logs exclude raw paths, query strings, headers, request bodies, credentials, API keys, and record fields.
 
-All routes except the two public probes require a bearer API key. Reader keys retrieve records; writer keys retrieve, create, update, and delete records; admins manage API keys, built-in roles, audit logs, and webhook endpoints. Permissions are predefined. The last active administrator cannot be revoked or downgraded. Admins can rotate keys with `POST /api-keys/{id}/rotate`; rotation atomically creates a new one-time credential and revokes its source key. The role and expiry are inherited unless explicitly replaced, and an expiry is never silently removed.
+All API routes except the two public probes require a bearer API key. The `/admin/` static dashboard shell is public but contains no data; every API call it makes still requires an administrator key. Reader keys retrieve records; writer keys retrieve, create, update, and delete records; admins manage API keys, built-in roles, audit logs, and webhook endpoints. Permissions are predefined. The last active administrator cannot be revoked or downgraded. Admins can rotate keys with `POST /api-keys/{id}/rotate`; rotation atomically creates a new one-time credential and revokes its source key. The role and expiry are inherited unless explicitly replaced, and an expiry is never silently removed.
 
 Successful record creation, update, and deletion, plus API-key creation, rotation, role changes, expiry changes, and revocations, are recorded transactionally in the audit table. Expiry changes are recorded as `api_key.expiry_changed` with the new timestamp or `none`. Webhook endpoint creation, update, secret rotation, and deactivation are also recorded, and webhook delivery replays are recorded as `webhook_delivery.replayed` with the delivery ID in details. Authentication attempts are also recorded as `authentication.attempt` events with an outcome, request ID, and bounded reason; successful events carry the key ID, while failures omit it. To keep failed-authentication floods from creating unbounded audit work, Atlas samples authentication events in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never persisted. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
 
@@ -171,11 +194,23 @@ The repository's `redocly.yaml` checks OpenAPI structure and references and trea
 Set `DATABASE_URL` to a PostgreSQL 16 test database before running the full suite. Integration tests skip when it is unset. GitHub Actions provisions a disposable PostgreSQL 16 service.
 
 ```sh
-go test ./...
-go test -race ./...
-go test -cover ./...
-go vet ./...
+go test ./cmd/... ./internal/...
+go test -race ./cmd/... ./internal/...
+go test -cover ./cmd/... ./internal/...
+go vet ./cmd/... ./internal/...
 ```
+
+The admin dashboard has its own Vitest and Testing Library suite. It covers authentication failure paths, memory-only credentials, secret non-caching, destructive confirmations, and page behavior:
+
+```sh
+cd web
+npm ci
+npm run lint
+npm run build
+npm run coverage
+```
+
+CI also regenerates `web/src/api/schema.d.ts` from the OpenAPI document and fails if the checked-in generated types differ.
 
 ## Deployment troubleshooting
 
@@ -188,7 +223,7 @@ go vet ./...
 
 ## Security notes
 
-API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expiry means the key does not expire, including existing keys. Expiry is enforced during authentication and expired keys are rejected before protected handlers. Rotation creates the replacement and revokes its source in one audited database transaction. The replacement keeps the source role and expiry unless an explicit role or future expiry is supplied; omitted or null expiry never clears a configured expiry. The last active administrator cannot be rotated to a non-admin role. Store the returned secret securely because it is shown only once. The HTTP server does not terminate TLS; deploy it behind a trusted HTTPS endpoint. Store database credentials and one-time API keys using approved secret-management tools. Authentication audit writes fail closed: if the audit insert cannot be committed, Atlas returns `503 authentication_unavailable` instead of serving the request. Per-identity sampling bounds audit writes during credential-stuffing attempts, and the sampling table is in memory per Atlas process. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.
+API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expiry means the key does not expire, including existing keys. Expiry is enforced during authentication and expired keys are rejected before protected handlers. Rotation creates the replacement and revokes its source in one audited database transaction. The replacement keeps the source role and expiry unless an explicit role or future expiry is supplied; omitted or null expiry never clears a configured expiry. The last active administrator cannot be rotated to a non-admin role. Store the returned secret securely because it is shown only once. The HTTP server does not terminate TLS; deploy it behind a trusted HTTPS endpoint. The admin dashboard is a static SPA served under `/admin/` with a restrictive Content Security Policy; it still requires the same administrator API key and does not add a server-side session or cookie. Store database credentials and one-time API keys using approved secret-management tools. Authentication audit writes fail closed: if the audit insert cannot be committed, Atlas returns `503 authentication_unavailable` instead of serving the request. Per-identity sampling bounds audit writes during credential-stuffing attempts, and the sampling table is in memory per Atlas process. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.
 
 
 ## Supply-chain security checks
@@ -198,7 +233,7 @@ Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 1
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.
 
-GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe`, pinned to its multi-architecture index digest. The Go 1.26.12 patch release includes fixes for `net/http` advisories GO-2026-7049, GO-2026-7051, and GO-2026-7052; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
+GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe`, pinned to its multi-architecture index digest. The dashboard builder is `node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f`, also pinned to its multi-architecture index digest. The Go 1.26.12 patch release includes fixes for `net/http` advisories GO-2026-7049, GO-2026-7051, and GO-2026-7052; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
 
 ### Run scans locally
 
@@ -206,7 +241,7 @@ Use Go 1.26.12 or newer and Docker to match CI. Install the same pinned scanner 
 
 ```sh
 go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-govulncheck ./...
+govulncheck ./cmd/... ./internal/...
 docker build --pull --tag atlas:local .
 ```
 

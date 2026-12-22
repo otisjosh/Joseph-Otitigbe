@@ -6,6 +6,8 @@ The authoritative machine-readable contract is [OpenAPI 3.1](openapi.yaml). All 
 {"error":{"code":"permission_denied","message":"the API key does not have permission for this operation"}}
 ```
 
+Atlas also serves a browser admin dashboard at `/admin/`. It is a static SPA that calls the same API with an administrator bearer key; it does not add API routes, cookies, or a separate server-side session. See the [deployment guide](DEPLOYMENT.md#admin-dashboard) for credential handling and hosting details.
+
 ## Authentication
 
 `GET /healthz` and `GET /readyz` are public and do not require an API key. All other documented endpoints require a bearer key:

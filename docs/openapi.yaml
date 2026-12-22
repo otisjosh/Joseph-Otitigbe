@@ -5,6 +5,8 @@ info:
   description: |
     HTTP contract for the Atlas API. API-key administration and audit-log access
     require the administrator permission. Health and readiness probes are public.
+    The browser admin dashboard at /admin/ is a static UI that calls this API; it
+    is not part of the machine-readable API contract and adds no API routes.
 servers:
   - url: http://localhost:8080
     description: Local development

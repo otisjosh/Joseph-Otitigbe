@@ -9,6 +9,7 @@ This guide runs Atlas and PostgreSQL as a two-service Docker Compose stack. It i
 - Atlas applies its pending forward migrations transactionally during startup. The migration runner uses a PostgreSQL advisory lock, so concurrent startup attempts are serialized.
 - PostgreSQL is not published to the host. Atlas is the only exposed service, and its host binding defaults to `127.0.0.1`.
 - Atlas health checks call its own `/readyz` endpoint through the `atlas healthcheck` command. `/healthz` remains a lightweight liveness probe.
+- Atlas serves the built React admin dashboard from `/admin/`; the image embeds the assets and requires no extra frontend service.
 - Compose rotates container logs with bounded `json-file` settings.
 
 ## Prerequisites
@@ -42,6 +43,9 @@ Important variables:
 | `ATLAS_PORT` | No | `8080` | Published host port for Atlas. |
 | `ATLAS_IMAGE` | No | `atlas:local` | Image tag Compose runs. A staging deployment can point this at a reviewed registry image. |
 | `ATLAS_HEALTHCHECK_URL` | No | `http://127.0.0.1:8080/readyz` | URL used by the container health check. Change it only if the internal Atlas port changes. |
+| `ATLAS_ADMIN_DIR` | No | `web/dist` | Directory containing the built admin dashboard assets. The image and a source checkout use the default. |
+| `ATLAS_REQUIRE_HTTPS` | No | `false` | When `true`, redirect safe requests to HTTPS and reject insecure state-changing requests. |
+| `ATLAS_PUBLIC_URL` | When HTTPS is required | none | Public HTTPS origin used for redirects; it must not contain credentials, a path, a query, or a fragment. |
 | `ATLAS_MAX_CONCURRENT_REQUESTS` | No | `256` | Bounded in-flight request limit. |
 | `ATLAS_RATE_LIMIT_PER_KEY` | No | `120` | Per-key fixed-window limit; `0` disables it. |
 | `ATLAS_RATE_LIMIT_PER_IP` | No | `600` | Per-source-address fixed-window limit; `0` disables it. |
@@ -74,6 +78,20 @@ curl -fsS http://127.0.0.1:8080/readyz
 ```
 
 `/healthz` returns an empty `200`. `/readyz` returns `{"status":"ready"}` when PostgreSQL is reachable. If `/healthz` succeeds but `/readyz` returns `503`, the Atlas process is alive but its database ping failed.
+
+## Admin dashboard
+
+The image embeds the built React dashboard and Atlas serves it at `/admin/`; no additional frontend service or port is required:
+
+```sh
+curl -fsS http://127.0.0.1:8080/admin/ >/dev/null
+```
+
+Sign in with an administrator API key. Credentials stay in memory by default; the optional "Remember for this tab only" setting uses per-tab `sessionStorage`, never `localStorage`. API-key and webhook secrets are shown once in a temporary dialog and are not written to query caches or browser storage. Use a dedicated, expiring administrator key and do not share a browser profile for operator access.
+
+The dashboard is a static SPA with a restrictive Content Security Policy. Atlas still authenticates every API request; the SPA does not create a server-side session or cookie. When deploying behind HTTPS, set `ATLAS_REQUIRE_HTTPS=true` and `ATLAS_PUBLIC_URL` to the public origin. Safe GET and HEAD requests are redirected; insecure state-changing requests are rejected. Ensure the reverse proxy forwards `X-Forwarded-Proto: https` so Atlas can recognize TLS-terminated requests.
+
+To serve a build from outside the image, mount the assets read-only and set `ATLAS_ADMIN_DIR` to that path. The container root filesystem remains read-only; no runtime writes are required.
 
 ## Provision the initial administrator key
 
