@@ -196,8 +196,6 @@ jobs:
             -d "{\"name\":\"e2e-persistence\",\"email\":\"$PERSIST_EMAIL\"}")"
           PERSIST_ID="$(printf '%s' "$PERSIST_JSON" | jq -r '.id')"
           test "$PERSIST_ID" != "null"
-          echo "E2E_PERSISTENCE_RECORD_ID=$PERSIST_ID" >> "$GITHUB_ENV"
-          echo "E2E_PERSISTENCE_EMAIL=$PERSIST_EMAIL" >> "$GITHUB_ENV"
           docker compose down
           docker compose up --detach --no-build
           for attempt in $(seq 1 60); do
@@ -212,7 +210,7 @@ jobs:
           done
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT count(*) FROM compose_persistence_probe"' | grep -qx 1
           curl --fail --silent --show-error -H "Authorization: Bearer $(cat "$RUNNER_TEMP/atlas-admin-key")" \
-            "http://127.0.0.1:18080/records/$E2E_PERSISTENCE_RECORD_ID" | jq -e --arg email "$E2E_PERSISTENCE_EMAIL" '.email == $email' >/dev/null
+            "http://127.0.0.1:18080/records/$PERSIST_ID" | jq -e --arg email "$PERSIST_EMAIL" '.email == $email' >/dev/null
       - name: Verify HTTPS enforcement through Compose
         run: |
           docker compose down
