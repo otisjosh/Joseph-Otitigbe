@@ -6,11 +6,13 @@ Thanks for helping improve Atlas.
 1. Create a focused branch from `main`.
 2. Keep changes small and explain their purpose in the pull request.
 3. Add or update tests for behavior changes. Database changes need versioned migrations and PostgreSQL integration tests.
-4. Run the checks below before opening a pull request. PostgreSQL integration tests require `DATABASE_URL`.
+4. Run the checks below before opening a pull request. PostgreSQL integration tests require `DATABASE_URL` and `ATLAS_TEST_ADMIN_DATABASE_URL`; the migration and runtime roles are described in [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md).
 
 ## Required checks
 ```sh
+go run ./cmd/atlas provision
 go run ./cmd/atlas migrate
+go run ./cmd/atlas db-check
 go test ./cmd/... ./internal/...
 go test -race ./cmd/... ./internal/...
 go test -cover ./cmd/... ./internal/...

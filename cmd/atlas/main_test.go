@@ -7,9 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -34,6 +34,22 @@ func TestLoadDatabaseURLValidatesWithoutExposingInput(t *testing.T) {
 	values["DATABASE_URL"] = "postgres://localhost:5432/atlas?sslmode=disable"
 	if got, err := loadDatabaseURL(getenv); err != nil || got != values["DATABASE_URL"] {
 		t.Fatalf("valid DATABASE_URL = %q, error = %v", got, err)
+	}
+}
+
+func TestLoadMigrationDatabaseURLDoesNotFallBack(t *testing.T) {
+	values := map[string]string{"DATABASE_URL": "postgres://runtime@localhost:5432/atlas?sslmode=disable"}
+	getenv := func(key string) string { return values[key] }
+	if _, err := loadMigrationDatabaseURL(getenv); err == nil || err.Error() != "ATLAS_MIGRATION_DATABASE_URL is required" {
+		t.Fatalf("missing migration URL error = %v, want required-setting error", err)
+	}
+	values["ATLAS_MIGRATION_DATABASE_URL"] = "not a postgres URL"
+	if _, err := loadMigrationDatabaseURL(getenv); err == nil || err.Error() != "ATLAS_MIGRATION_DATABASE_URL is invalid" {
+		t.Fatalf("invalid migration URL error = %v, want safe configuration error", err)
+	}
+	values["ATLAS_MIGRATION_DATABASE_URL"] = "postgres://migrator@localhost:5432/atlas?sslmode=disable"
+	if got, err := loadMigrationDatabaseURL(getenv); err != nil || got != values["ATLAS_MIGRATION_DATABASE_URL"] {
+		t.Fatalf("valid migration URL = %q, error = %v", got, err)
 	}
 }
 
@@ -147,6 +163,7 @@ func TestNewServerSetsTimeoutsAndHeaderLimit(t *testing.T) {
 }
 
 type failingPinger struct{}
+
 func (failingPinger) Ping(context.Context) error { return errors.New("database URL contains password") }
 
 func TestRoutesKeepHealthLightweightAndReadyzSafe(t *testing.T) {

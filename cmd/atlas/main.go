@@ -56,14 +56,59 @@ func newServer(addr string, handler http.Handler) *http.Server {
 }
 
 func loadDatabaseURL(getenv func(string) string) (string, error) {
-	databaseURL := strings.TrimSpace(getenv("DATABASE_URL"))
+	return loadDatabaseURLSetting(getenv, "DATABASE_URL")
+}
+
+func loadMigrationDatabaseURL(getenv func(string) string) (string, error) {
+	return loadDatabaseURLSetting(getenv, "ATLAS_MIGRATION_DATABASE_URL")
+}
+
+func loadBootstrapDatabaseURL(getenv func(string) string) (string, error) {
+	return loadDatabaseURLSetting(getenv, "ATLAS_BOOTSTRAP_DATABASE_URL")
+}
+
+func loadDatabaseURLSetting(getenv func(string) string, key string) (string, error) {
+	databaseURL := strings.TrimSpace(getenv(key))
 	if databaseURL == "" {
-		return "", errors.New("DATABASE_URL is required")
+		return "", fmt.Errorf("%s is required", key)
 	}
 	if _, err := pgxpool.ParseConfig(databaseURL); err != nil {
-		return "", errors.New("DATABASE_URL is invalid")
+		return "", fmt.Errorf("%s is invalid", key)
 	}
 	return databaseURL, nil
+}
+
+func loadRoleSetting(getenv func(string) string, key, fallback string) (string, error) {
+	role := strings.TrimSpace(getenv(key))
+	if role == "" {
+		role = fallback
+	}
+	if err := postgres.ValidateRoleName(role); err != nil {
+		return "", fmt.Errorf("%s must be a simple PostgreSQL role name", key)
+	}
+	return role, nil
+}
+
+func loadDatabaseName(getenv func(string) string) (string, error) {
+	name := strings.TrimSpace(getenv("ATLAS_DATABASE_NAME"))
+	if name == "" {
+		name = "atlas"
+	}
+	if strings.ContainsRune(name, '\x00') {
+		return "", errors.New("ATLAS_DATABASE_NAME is invalid")
+	}
+	return name, nil
+}
+
+func loadProvisionMode(getenv func(string) string) (postgres.ProvisionMode, error) {
+	switch strings.TrimSpace(getenv("ATLAS_PROVISION_MODE")) {
+	case "", string(postgres.ProvisionFresh):
+		return postgres.ProvisionFresh, nil
+	case string(postgres.ProvisionUpgrade):
+		return postgres.ProvisionUpgrade, nil
+	default:
+		return "", errors.New("ATLAS_PROVISION_MODE must be fresh or upgrade")
+	}
 }
 
 func loadListenAddress(getenv func(string) string) (string, error) {
@@ -97,7 +142,48 @@ func openDatabase(ctx context.Context) (*postgres.KeyStore, *postgres.Store, *pg
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return openDatabaseURL(ctx, databaseURL)
+	return openRuntimeDatabase(ctx, databaseURL)
+}
+
+func openRuntimeDatabase(ctx context.Context, databaseURL string) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
+	keyStore, store, pool, err := openDatabaseURL(ctx, databaseURL)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	runtimeRole, err := loadRoleSetting(os.Getenv, "ATLAS_RUNTIME_ROLE", "atlas_runtime")
+	if err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	migrationRole, err := loadRoleSetting(os.Getenv, "ATLAS_MIGRATION_ROLE", "atlas_migrator")
+	if err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	bootstrapRole, err := loadRoleSetting(os.Getenv, "ATLAS_BOOTSTRAP_ROLE", "atlas")
+	if err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	databaseName, err := loadDatabaseName(os.Getenv)
+	if err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
+	if err := postgres.VerifyRuntimePrivileges(ctx, pool, postgres.RuntimePrivilegeOptions{
+		Role:          runtimeRole,
+		Database:      databaseName,
+		MigrationRole: migrationRole,
+		BootstrapRole: bootstrapRole,
+	}); err != nil {
+		pool.Close()
+		return nil, nil, nil, fmt.Errorf("verify runtime privileges: %w", err)
+	}
+	return keyStore, store, pool, nil
 }
 
 func openDatabaseURL(ctx context.Context, databaseURL string) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
@@ -122,7 +208,7 @@ func migrateDatabase(args []string) error {
 		return errors.New("migrate does not accept positional arguments")
 	}
 
-	databaseURL, err := loadDatabaseURL(os.Getenv)
+	databaseURL, err := loadMigrationDatabaseURL(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -134,6 +220,25 @@ func migrateDatabase(args []string) error {
 	if err != nil {
 		return err
 	}
+	migrationRole, err := loadRoleSetting(os.Getenv, "ATLAS_MIGRATION_ROLE", "atlas_migrator")
+	if err != nil {
+		return err
+	}
+	runtimeRole, err := loadRoleSetting(os.Getenv, "ATLAS_RUNTIME_ROLE", "atlas_runtime")
+	if err != nil {
+		return err
+	}
+	bootstrapRole, err := loadRoleSetting(os.Getenv, "ATLAS_BOOTSTRAP_ROLE", "atlas")
+	if err != nil {
+		return err
+	}
+	databaseName, err := loadDatabaseName(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+		return err
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -143,9 +248,18 @@ func migrateDatabase(args []string) error {
 	}
 	defer pool.Close()
 
+	if err := postgres.VerifyMigrationPrivileges(ctx, pool, postgres.MigrationPrivilegeOptions{
+		Role:     migrationRole,
+		Database: databaseName,
+	}); err != nil {
+		return err
+	}
 	result, err := postgres.Migrate(ctx, pool, options)
 	if err != nil {
 		return err
+	}
+	if err := postgres.ReconcileRuntimePrivileges(ctx, pool, runtimeRole); err != nil {
+		return fmt.Errorf("reconcile runtime privileges: %w", err)
 	}
 	if err := postgres.VerifySchema(ctx, pool); err != nil {
 		return fmt.Errorf("verify migrated schema: %w", err)
@@ -156,6 +270,117 @@ func migrateDatabase(args []string) error {
 		slog.Any("applied_versions", result.AppliedVersions),
 		slog.Int64("duration_ms", result.Duration.Milliseconds()),
 	)
+	return nil
+}
+
+func dbCheck(args []string) error {
+	flags := flag.NewFlagSet("db-check", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("db-check does not accept positional arguments")
+	}
+	databaseURL, err := loadDatabaseURL(os.Getenv)
+	if err != nil {
+		return err
+	}
+	runtimeRole, err := loadRoleSetting(os.Getenv, "ATLAS_RUNTIME_ROLE", "atlas_runtime")
+	if err != nil {
+		return err
+	}
+	migrationRole, err := loadRoleSetting(os.Getenv, "ATLAS_MIGRATION_ROLE", "atlas_migrator")
+	if err != nil {
+		return err
+	}
+	bootstrapRole, err := loadRoleSetting(os.Getenv, "ATLAS_BOOTSTRAP_ROLE", "atlas")
+	if err != nil {
+		return err
+	}
+	databaseName, err := loadDatabaseName(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := postgres.Open(ctx, databaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := postgres.VerifySchema(ctx, pool); err != nil {
+		return fmt.Errorf("verify database schema: %w", err)
+	}
+	if err := postgres.VerifyRuntimePrivileges(ctx, pool, postgres.RuntimePrivilegeOptions{
+		Role:          runtimeRole,
+		Database:      databaseName,
+		MigrationRole: migrationRole,
+		BootstrapRole: bootstrapRole,
+	}); err != nil {
+		return fmt.Errorf("verify runtime privileges: %w", err)
+	}
+	return nil
+}
+
+func provisionDatabase(args []string) error {
+	flags := flag.NewFlagSet("provision", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("provision does not accept positional arguments")
+	}
+	databaseURL, err := loadBootstrapDatabaseURL(os.Getenv)
+	if err != nil {
+		return err
+	}
+	mode, err := loadProvisionMode(os.Getenv)
+	if err != nil {
+		return err
+	}
+	bootstrapRole, err := loadRoleSetting(os.Getenv, "ATLAS_BOOTSTRAP_ROLE", "atlas")
+	if err != nil {
+		return err
+	}
+	migrationRole, err := loadRoleSetting(os.Getenv, "ATLAS_MIGRATION_ROLE", "atlas_migrator")
+	if err != nil {
+		return err
+	}
+	runtimeRole, err := loadRoleSetting(os.Getenv, "ATLAS_RUNTIME_ROLE", "atlas_runtime")
+	if err != nil {
+		return err
+	}
+	databaseName, err := loadDatabaseName(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pool, err := postgres.Open(ctx, databaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := postgres.Provision(ctx, pool, postgres.ProvisionOptions{
+		Mode:              mode,
+		BootstrapRole:     bootstrapRole,
+		MigrationRole:     migrationRole,
+		RuntimeRole:       runtimeRole,
+		MigrationPassword: os.Getenv("ATLAS_MIGRATION_PASSWORD"),
+		RuntimePassword:   os.Getenv("ATLAS_RUNTIME_PASSWORD"),
+		DatabaseName:      databaseName,
+	}); err != nil {
+		return err
+	}
+	newJSONLogger(os.Stderr).Info("provision_completed", slog.String("mode", string(mode)))
 	return nil
 }
 
@@ -216,7 +441,7 @@ func runServer() error {
 	}
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 20*time.Second)
-	keyStore, recordStore, closer, err := openDatabaseURL(startupCtx, databaseURL)
+	keyStore, recordStore, closer, err := openRuntimeDatabase(startupCtx, databaseURL)
 	cancelStartup()
 	if err != nil {
 		return err
@@ -340,6 +565,8 @@ func main() {
 			logger := newJSONLogger(os.Stderr)
 			if postgres.IsSchemaCompatibilityError(err) {
 				logger.Error("migration_schema_incompatible", slog.String("reason", err.Error()))
+			} else if postgres.IsPrivilegeError(err) {
+				logger.Error("migration_privileges_invalid")
 			} else {
 				logger.Error("migration_failed")
 			}
@@ -352,8 +579,36 @@ func main() {
 			logger := newJSONLogger(os.Stderr)
 			if postgres.IsSchemaCompatibilityError(err) {
 				logger.Error("provision_key_schema_incompatible", slog.String("reason", err.Error()))
+			} else if postgres.IsPrivilegeError(err) {
+				logger.Error("provision_key_runtime_privileges_invalid")
 			} else {
 				logger.Error("provision_key_failed")
+			}
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "db-check" {
+		if err := dbCheck(os.Args[2:]); err != nil {
+			logger := newJSONLogger(os.Stderr)
+			if postgres.IsSchemaCompatibilityError(err) {
+				logger.Error("database_schema_incompatible", slog.String("reason", err.Error()))
+			} else if postgres.IsPrivilegeError(err) {
+				logger.Error("database_acl_check_failed")
+			} else {
+				logger.Error("database_check_failed")
+			}
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "provision" {
+		if err := provisionDatabase(os.Args[2:]); err != nil {
+			logger := newJSONLogger(os.Stderr)
+			if postgres.IsPrivilegeError(err) {
+				logger.Error("provision_privileges_invalid")
+			} else {
+				logger.Error("provision_failed")
 			}
 			os.Exit(1)
 		}
@@ -367,6 +622,8 @@ func main() {
 			logger.Error("server_configuration_invalid", slog.String("reason", configErr.Error()))
 		case postgres.IsSchemaCompatibilityError(err):
 			logger.Error("server_schema_incompatible", slog.String("reason", err.Error()))
+		case postgres.IsPrivilegeError(err):
+			logger.Error("server_runtime_privileges_invalid")
 		default:
 			logger.Error("server_failed")
 		}
