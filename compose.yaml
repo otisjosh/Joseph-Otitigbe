@@ -23,6 +23,37 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  migrate:
+    image: ${ATLAS_IMAGE:-atlas:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: "postgres://${POSTGRES_USER:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}"
+      ATLAS_MIGRATION_TIMEOUT: "${ATLAS_MIGRATION_TIMEOUT:-10m}"
+      ATLAS_MIGRATION_LOCK_TIMEOUT: "${ATLAS_MIGRATION_LOCK_TIMEOUT:-30s}"
+      ATLAS_MIGRATION_STATEMENT_TIMEOUT: "${ATLAS_MIGRATION_STATEMENT_TIMEOUT:-10m}"
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   atlas:
     image: ${ATLAS_IMAGE:-atlas:local}
     build:
@@ -32,6 +63,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: "postgres://${POSTGRES_USER:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
       PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}"
