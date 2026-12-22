@@ -6,13 +6,14 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 
 - Go 1.26.12 or newer.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
+- Docker Engine with the Compose v2 plugin for the complete local stack.
 - A PostgreSQL database role authorized to create Atlas tables, indexes, and migration metadata.
 
 ## PostgreSQL and environment setup
 
 Install and start PostgreSQL 16 using your platform's package manager or approved development environment. Create a local database named `atlas` (for example, with `createdb atlas`) and configure its local role according to your PostgreSQL installation.
 
-Set `DATABASE_URL` from your local environment or approved secret manager. The safe template in `.env.example` is a reference only; Go does not load `.env` files automatically. Export values into the process environment. Never commit populated environment files or credentials.
+Set `DATABASE_URL` from your local environment or approved secret manager. For direct `go run` processes, export values into the environment; Go does not load `.env` files automatically. For Docker Compose, copy `.env.example` to `.env`; Compose uses it for variable interpolation and passes the password separately as `PGPASSWORD`, so the password is not placed in `DATABASE_URL`. Never commit populated environment files or credentials. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete Compose runbook.
 
 ```sh
 export DATABASE_URL='postgres://<user>:<password>@localhost:5432/atlas?sslmode=disable'
@@ -59,6 +60,31 @@ go run ./cmd/atlas
 
 The server listens on `:8080` by default; set `ATLAS_ADDR` to change it. On SIGINT or SIGTERM, Atlas drains active HTTP requests before closing its PostgreSQL pool.
 
+## Run the complete stack with Docker Compose
+
+The repository includes `compose.yaml` for Atlas and PostgreSQL. It creates a persistent PostgreSQL volume, waits for PostgreSQL health before starting Atlas, runs Atlas as UID/GID `65532` with a read-only root filesystem and dropped capabilities, and health-checks Atlas through `/readyz`.
+
+```sh
+cp .env.example .env
+chmod 600 .env
+# Set POSTGRES_PASSWORD in .env, for example with: openssl rand -base64 32
+docker compose up -d --build
+docker compose ps
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+PostgreSQL is not published to the host; only Atlas is bound, to `127.0.0.1:8080` by default. Provision the first administrator key with:
+
+```sh
+umask 077
+docker compose exec -T atlas /atlas provision-key --name initial-admin --role admin > /tmp/atlas-admin.json
+jq -r '.api_key' /tmp/atlas-admin.json
+rm -f /tmp/atlas-admin.json
+```
+
+Store the one-time key in your approved secret manager. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for variable descriptions, basic API operations, stop/restart behavior, backup and restore, and controlled staging guidance.
+
 ## Run Atlas in Docker
 
 Build the multi-stage image from the repository root:
@@ -67,7 +93,7 @@ Build the multi-stage image from the repository root:
 docker build --pull -t atlas:local .
 ```
 
-The runtime image contains the statically compiled Atlas binary on a minimal Distroless base and runs as UID/GID 65532. It has no shell or package manager. Start the API with `DATABASE_URL` supplied by the host environment or your deployment's secret manager:
+The runtime image contains the statically compiled Atlas binary on a minimal Distroless base and runs as UID/GID 65532. It has no shell or package manager. It includes a Docker health check that runs `/atlas healthcheck` against the local `/readyz` endpoint. Start the API with `DATABASE_URL` supplied by the host environment or your deployment's secret manager:
 
 ```sh
 docker run --rm --name atlas -p 8080:8080 \
@@ -75,7 +101,7 @@ docker run --rm --name atlas -p 8080:8080 \
   --env DATABASE_URL --env ATLAS_ADDR=0.0.0.0:8080 atlas:local
 ```
 
-Do not put the database URL in the Dockerfile, image build arguments, shell history, or committed files. When PostgreSQL runs in Docker Compose, use its service name as the database host. From Docker Desktop, use the supported host gateway name when PostgreSQL runs on the host; container `localhost` refers to the Atlas container itself. Atlas starts after PostgreSQL is reachable and applies pending migrations on startup.
+Do not put the database URL in the Dockerfile, image build arguments, shell history, or committed files. When PostgreSQL runs in Docker Compose, use its service name as the database host. From Docker Desktop, use the supported host gateway name when PostgreSQL runs on the host; container `localhost` refers to the Atlas container itself. Atlas starts after PostgreSQL is reachable and applies pending migrations on startup. If you change `ATLAS_ADDR`, also set `ATLAS_HEALTHCHECK_URL` to the matching local probe URL.
 
 To provision a key using the same image, run it as a one-shot command and capture stdout directly in an approved secret manager:
 
@@ -88,7 +114,7 @@ Send SIGTERM for a graceful stop. Atlas drains active HTTP requests for up to 10
 
 ## Database backup and restore
 
-Use PostgreSQL 16 client tools and keep backup files in encrypted, access-controlled storage. This example creates a custom-format logical backup without ownership or ACL entries:
+Use PostgreSQL 16 client tools and keep backup files in encrypted, access-controlled storage. For the Compose stack, use `docker compose exec` as shown in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). This example creates a custom-format logical backup without ownership or ACL entries:
 
 ```sh
 pg_dump --format=custom --no-owner --no-acl --file=atlas.backup "$DATABASE_URL"
@@ -167,7 +193,7 @@ API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expir
 
 ## Supply-chain security checks
 
-Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 16 integration tests, race checks, coverage, vet, OpenAPI lint, and Docker non-root verification. CI also runs:
+Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 16 integration tests, race checks, coverage, vet, OpenAPI lint, and Docker non-root verification. The Docker job also validates `docker compose config`, starts the Compose stack with a disposable password, waits for `/readyz`, verifies the migration ledger and liveness/readiness probes, and checks that PostgreSQL data survives a `docker compose down`/`up` cycle without deleting the named volume. CI also runs:
 
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.
