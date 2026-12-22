@@ -17,6 +17,7 @@ Install and start PostgreSQL 16 using your platform's package manager or approve
 Set the bootstrap, migration, and runtime connection settings from your local environment or approved secret manager. The bootstrap, migration, and runtime role names must be distinct; provisioning, migration, and server startup reject duplicate names. For direct `go run` processes, export values into the environment; Go does not load `.env` files automatically. For Docker Compose, copy `.env.example` to `.env`; Compose uses it for variable interpolation and passes passwords separately as `PGPASSWORD`, so passwords are not placed in URLs. Never commit populated environment files or credentials. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md) for the role model and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete Compose runbook.
 
 ```sh
+export ATLAS_DATABASE_SSL_MODE='disable' # local PostgreSQL only; production uses verify-full
 export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://<bootstrap-user>:<password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<password>@localhost:5432/atlas?sslmode=disable'
 export DATABASE_URL='postgres://atlas_runtime:<password>@localhost:5432/atlas?sslmode=disable'
@@ -51,7 +52,9 @@ The concurrency setting must be between 1 and 10,000. Per-key and per-IP limits 
 
 The source-address budget is applied to protected-route requests before authentication using the socket's `RemoteAddr`. After the selector lookup and secret verification, the per-key budget is checked before the last-used/revocation recheck write; a rejected request never reaches authorization or a handler. Atlas ignores `Forwarded` and `X-Forwarded-For` headers. When multiple clients connect through a proxy, they share the proxy's source-address budget. Rate state is in memory per Atlas process and does not coordinate across replicas. A full table rejects new identities with `429` until expired entries are cleaned; existing entries remain bounded and usable within their configured budgets. Health probes use reserved capacity separate from the normal request limit: up to 16 liveness handlers and up to 2 readiness checks can run concurrently. Readiness checks still use the existing two-second PostgreSQL ping timeout; excess health requests fail fast with 503 instead of starting unbounded database work.
 
-Use `sslmode=disable` only for trusted local PostgreSQL. Require TLS for deployed databases. Prefer certificate and hostname verification with `sslmode=verify-full` and your provider's trusted CA configuration; use `sslmode=require` only when encryption without server identity verification is an accepted deployment policy. URL-encode reserved characters in connection credentials.
+Production PostgreSQL connections require TLS with certificate-chain and hostname verification. Set `ATLAS_DATABASE_SSL_MODE=verify-full` and put the provider's CA certificate PEM in `ATLAS_DATABASE_CA_CERT` through the approved secret manager or encrypted deployment configuration. Atlas loads the CA from that environment value, verifies the server certificate and hostname, and fails the connection on any verification error; it does not retry with a weaker TLS mode. The same policy applies to runtime and migration connections, and to provisioning, `db-check`, and `provision-key`. `ATLAS_DATABASE_SSL_MODE` defaults to `verify-full`, so a missing CA stops startup rather than falling back to plaintext.
+
+`ATLAS_DATABASE_SSL_MODE=disable` is an explicit local-development exception for PostgreSQL reachable only on the private Compose network. Do not use it for deployed databases. `sslmode=disable` in a URL does not override the TLS mode selected by `ATLAS_DATABASE_SSL_MODE`; Atlas applies the environment policy to every connection. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#postgresql-tls) for DigitalOcean Managed PostgreSQL configuration and the difference between `verify-full` and encryption-only modes. URL-encode reserved characters in connection credentials.
 
 ## Database migrations
 
@@ -167,7 +170,8 @@ The runtime image contains the statically compiled Atlas binary on a minimal Dis
 ```sh
 docker run --rm --name atlas -p 8080:8080 \
   --read-only --cap-drop=ALL --security-opt=no-new-privileges \
-  --env DATABASE_URL --env ATLAS_ADDR=0.0.0.0:8080 atlas:local
+  --env DATABASE_URL --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
+  --env ATLAS_ADDR=0.0.0.0:8080 atlas:local
 ```
 
 Do not put the database URL in the Dockerfile, image build arguments, shell history, or committed files. When PostgreSQL runs in Docker Compose, use its service name as the database host. From Docker Desktop, use the supported host gateway name when PostgreSQL runs on the host; container `localhost` refers to the Atlas container itself. Run the migration command once before starting the API container:
@@ -176,9 +180,12 @@ Do not put the database URL in the Dockerfile, image build arguments, shell hist
 docker run --rm --env ATLAS_BOOTSTRAP_DATABASE_URL --env ATLAS_MIGRATION_DATABASE_URL \
   --env ATLAS_BOOTSTRAP_ROLE --env ATLAS_MIGRATION_ROLE --env ATLAS_RUNTIME_ROLE \
   --env ATLAS_DATABASE_NAME --env ATLAS_MIGRATION_PASSWORD --env ATLAS_RUNTIME_PASSWORD \
+  --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
   --entrypoint /atlas atlas:local provision
 docker run --rm --env ATLAS_MIGRATION_DATABASE_URL --env ATLAS_MIGRATION_ROLE \
-  --env ATLAS_RUNTIME_ROLE --env ATLAS_DATABASE_NAME --entrypoint /atlas atlas:local migrate
+  --env ATLAS_RUNTIME_ROLE --env ATLAS_DATABASE_NAME \
+  --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
+  --entrypoint /atlas atlas:local migrate
 ```
 
 If you change `ATLAS_ADDR`, also set `ATLAS_HEALTHCHECK_URL` to the matching local probe URL.
@@ -248,7 +255,7 @@ The repository's `redocly.yaml` checks OpenAPI structure and references and trea
 
 ## Tests and static analysis
 
-Set `DATABASE_URL` and `ATLAS_TEST_ADMIN_DATABASE_URL` to a PostgreSQL 16 test database before running the full suite. The admin URL is used to create per-test schemas and disposable databases; `DATABASE_URL` is the normal integration-test connection. Create `atlas_migrator` and `atlas_runtime` roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`, grant the migration role schema `CREATE`, and set `ATLAS_BOOTSTRAP_ROLE` (the test database owner, often `postgres`), `ATLAS_MIGRATION_ROLE`, `ATLAS_RUNTIME_ROLE`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD`. Integration tests skip when the URLs are unset. GitHub Actions provisions the roles and a disposable PostgreSQL 16 service.
+Set `DATABASE_URL` and `ATLAS_TEST_ADMIN_DATABASE_URL` to a PostgreSQL 16 test database and set `ATLAS_DATABASE_SSL_MODE=disable` for a trusted local test database before running the full suite. The admin URL is used to create per-test schemas and disposable databases; `DATABASE_URL` is the normal integration-test connection. Create `atlas_migrator` and `atlas_runtime` roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`, grant the migration role schema `CREATE`, and set `ATLAS_BOOTSTRAP_ROLE` (the test database owner, often `postgres`), `ATLAS_MIGRATION_ROLE`, `ATLAS_RUNTIME_ROLE`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD`. Integration tests skip when the URLs are unset. GitHub Actions provisions the roles and a disposable PostgreSQL 16 service.
 
 ```sh
 go test ./cmd/... ./internal/...

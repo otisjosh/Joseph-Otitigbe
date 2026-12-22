@@ -23,6 +23,8 @@ Use separate settings for each connection. `migrate` never falls back to
 | `ATLAS_BOOTSTRAP_DATABASE_URL` | `atlas provision` |
 | `ATLAS_MIGRATION_DATABASE_URL` | `atlas migrate` |
 | `DATABASE_URL` | the HTTP server, `atlas provision-key`, and `atlas db-check` |
+| `ATLAS_DATABASE_SSL_MODE` | all Atlas database connections |
+| `ATLAS_DATABASE_CA_CERT` | all Atlas database connections using `verify-full` |
 
 The role names are configured with `ATLAS_BOOTSTRAP_ROLE`,
 `ATLAS_MIGRATION_ROLE`, and `ATLAS_RUNTIME_ROLE`. They must be three different
@@ -30,9 +32,30 @@ role names. `ATLAS_DATABASE_NAME` must match the database in each URL.
 Passwords can be supplied by the URL or by `PGPASSWORD`; never commit a
 populated URL or environment file.
 
+### PostgreSQL TLS
+
+`ATLAS_DATABASE_SSL_MODE` is applied to every Atlas database connection, not
+only to the runtime URL. It accepts `verify-full` and `disable`; an unset value
+defaults to `verify-full`. `verify-full` loads the trusted CA certificate from
+the `ATLAS_DATABASE_CA_CERT` environment value as PEM data, verifies the server
+certificate chain, and verifies the server hostname from the connection URL. It
+never falls back to an unverified or plaintext connection.
+
+`ATLAS_DATABASE_CA_CERT` must contain the CA certificate PEM itself, not a file
+path. Supply it through the deployment secret manager or encrypted environment
+configuration; never commit it. Missing, unreadable, malformed, or non-CA
+certificate data fails configuration before a connection is attempted. The same
+TLS policy applies to `DATABASE_URL`, `ATLAS_MIGRATION_DATABASE_URL`, and
+`ATLAS_BOOTSTRAP_DATABASE_URL`, preserving the separate role credentials.
+
+`disable` is only for local PostgreSQL reachable on a controlled network such as
+the private Compose network. It is not a production option. A URL
+`sslmode=disable` does not override the environment TLS mode.
+
 ## Fresh installation
 
 ```sh
+export ATLAS_DATABASE_SSL_MODE=disable # local PostgreSQL only
 export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://atlas:<bootstrap-password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<migration-password>@localhost:5432/atlas?sslmode=disable'
 export DATABASE_URL='postgres://atlas_runtime:<runtime-password>@localhost:5432/atlas?sslmode=disable'

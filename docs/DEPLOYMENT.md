@@ -46,6 +46,8 @@ Important variables:
 | `ATLAS_MIGRATION_PASSWORD` | Yes | none | Password used when creating the migration role. An existing role keeps its current password. |
 | `ATLAS_RUNTIME_PASSWORD` | Yes | none | Password used when creating the runtime role. An existing role keeps its current password. |
 | `ATLAS_PROVISION_MODE` | No | `upgrade` | `upgrade` is idempotent and supports restarts. `fresh` refuses to run when application tables already exist. |
+| `ATLAS_DATABASE_SSL_MODE` | No | `disable` in Compose | PostgreSQL TLS policy. Local Compose explicitly uses `disable`; production must use `verify-full`. When the application setting is unset outside Compose, it defaults to `verify-full`. |
+| `ATLAS_DATABASE_CA_CERT` | With `verify-full` | none | PEM contents of the trusted PostgreSQL CA certificate. Supply through the deployment secret manager or encrypted environment configuration; do not provide a file path. |
 | `COMPOSE_PROJECT_NAME` | No | `atlas` | Compose project and volume prefix. |
 | `ATLAS_BIND_ADDRESS` | No | `127.0.0.1` | Host address for the Atlas port. Keep localhost unless a firewall or trusted reverse proxy fronts the service. |
 | `ATLAS_PORT` | No | `8080` | Published host port for Atlas. |
@@ -72,7 +74,25 @@ migration: postgres://<ATLAS_MIGRATION_ROLE>@postgres:5432/<POSTGRES_DB>?sslmode
 runtime:   postgres://<ATLAS_RUNTIME_ROLE>@postgres:5432/<POSTGRES_DB>?sslmode=disable
 ```
 
-The runtime and migration containers never receive the bootstrap password. `atlas migrate` never falls back to `DATABASE_URL`. Atlas does not log the connection URL, password, request headers, or request bodies. Keep role and database names to simple URL-safe identifiers; otherwise URL-encode them in the connection string. PostgreSQL runs only on the private Compose network, so `sslmode=disable` is appropriate for this single-host MVP topology. Do not expose PostgreSQL directly; use `docker compose exec` for operator access. See [DATABASE_ROLES.md](DATABASE_ROLES.md) for the role model and the exact ownership-transfer procedure.
+The runtime and migration containers never receive the bootstrap password. `atlas migrate` never falls back to `DATABASE_URL`. Atlas does not log the connection URL, password, request headers, or request bodies. Keep role and database names to simple URL-safe identifiers; otherwise URL-encode them in the connection string. PostgreSQL runs only on the private Compose network, so `ATLAS_DATABASE_SSL_MODE=disable` is an explicit local-development exception for this single-host MVP topology, not a production default. Do not expose PostgreSQL directly; use `docker compose exec` for operator access. See [DATABASE_ROLES.md](DATABASE_ROLES.md) for the role model and the exact ownership-transfer procedure.
+
+## PostgreSQL TLS
+
+Production Atlas connections use PostgreSQL TLS with certificate-chain and hostname verification. Set `ATLAS_DATABASE_SSL_MODE=verify-full` and provide the trusted CA certificate PEM in `ATLAS_DATABASE_CA_CERT`. Atlas loads that value as PEM data, verifies the server certificate chain, and verifies the hostname from the connection URL. Any verification failure stops the connection; Atlas does not retry with `sslmode=require`, `sslmode=prefer`, or `sslmode=disable`.
+
+For DigitalOcean Managed PostgreSQL:
+
+1. Obtain the cluster CA certificate from the DigitalOcean control panel or API. Do not use a certificate from an unrelated cluster.
+2. Store the complete PEM contents in the App Platform encrypted environment variable `ATLAS_DATABASE_CA_CERT` for every Atlas component that connects to PostgreSQL: runtime, migration, and provisioning.
+3. Set `ATLAS_DATABASE_SSL_MODE=verify-full` in those components. The application default is already `verify-full`; make it explicit in deployment configuration so a missing value cannot be mistaken for a local-development setting.
+4. Use the managed database hostname in `DATABASE_URL` and `ATLAS_MIGRATION_DATABASE_URL`, and use `sslmode=verify-full` in those URLs for clarity. The environment policy is authoritative and overrides any weaker URL `sslmode`.
+5. Keep the bootstrap, migration, and runtime URLs and credentials separate. TLS does not replace the separate-role controls.
+
+`verify-full` is different from merely enabling encryption. `sslmode=require` encrypts traffic but does not authenticate the server certificate or hostname, so it does not protect against a wrong or impersonated database endpoint. `verify-full` checks both the certificate chain against the configured CA and the server hostname against the certificate. Certificate and hostname verification must remain enabled for production because an encrypted connection to an unverified endpoint can still expose credentials and data to an attacker.
+
+`ATLAS_DATABASE_CA_CERT` is PEM content, not a path. Never commit the certificate, a populated environment file, or a database URL. Missing, unreadable, malformed, or non-CA PEM data fails before a connection is attempted. The same TLS configuration is used by runtime and migration connections, and by `atlas provision`, `atlas db-check`, and `atlas provision-key`.
+
+Local Compose sets `ATLAS_DATABASE_SSL_MODE=disable` explicitly because PostgreSQL is reachable only on the private Compose network and is not published to the host. Do not copy that setting to a shared or production deployment. This repository has not been tested against an actual DigitalOcean Managed PostgreSQL instance; validate the CA value, hostname, VPC connectivity, and App Platform secret wiring against the real cluster before production rollout.
 
 ## Start the complete application
 

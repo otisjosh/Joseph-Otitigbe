@@ -120,6 +120,7 @@ func mainDatabaseName(t *testing.T, databaseURL string) string {
 func setRuntimeEnvironment(t *testing.T, databaseURL, runtimeURL string) {
 	t.Helper()
 	t.Setenv("DATABASE_URL", runtimeURL)
+	t.Setenv("ATLAS_DATABASE_SSL_MODE", postgres.DatabaseSSLModeDisable)
 	t.Setenv("ATLAS_RUNTIME_ROLE", testRoleSetting("ATLAS_RUNTIME_ROLE", "atlas_runtime"))
 	t.Setenv("ATLAS_MIGRATION_ROLE", testRoleSetting("ATLAS_MIGRATION_ROLE", "atlas_migrator"))
 	t.Setenv("ATLAS_BOOTSTRAP_ROLE", testRoleSetting("ATLAS_BOOTSTRAP_ROLE", "postgres"))
@@ -277,6 +278,7 @@ func TestProvisionKeyDoesNotMigrate(t *testing.T) {
 func TestMigrateDatabaseCommand(t *testing.T) {
 	databaseURL := mainSchemaURL(t)
 	t.Setenv("ATLAS_MIGRATION_DATABASE_URL", mainMigrationURL(t, databaseURL))
+	t.Setenv("ATLAS_DATABASE_SSL_MODE", postgres.DatabaseSSLModeDisable)
 	t.Setenv("ATLAS_MIGRATION_ROLE", testRoleSetting("ATLAS_MIGRATION_ROLE", "atlas_migrator"))
 	t.Setenv("ATLAS_RUNTIME_ROLE", testRoleSetting("ATLAS_RUNTIME_ROLE", "atlas_runtime"))
 	t.Setenv("ATLAS_DATABASE_NAME", mainDatabaseName(t, databaseURL))

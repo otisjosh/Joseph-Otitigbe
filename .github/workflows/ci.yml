@@ -29,6 +29,7 @@ jobs:
       DATABASE_URL: postgres://postgres@localhost:5432/atlas_test?sslmode=disable
       ATLAS_TEST_ADMIN_DATABASE_URL: postgres://postgres@localhost:5432/atlas_test?sslmode=disable
       ATLAS_DATABASE_NAME: atlas_test
+      ATLAS_DATABASE_SSL_MODE: disable
       ATLAS_BOOTSTRAP_ROLE: postgres
       ATLAS_MIGRATION_ROLE: atlas_migrator
       ATLAS_RUNTIME_ROLE: atlas_runtime

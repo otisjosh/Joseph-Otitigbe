@@ -9,8 +9,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Open parses the connection string, creates the pool, and verifies
-// connectivity. It does not execute migrations.
+// Open is the URL-driven helper used by integration tests and tooling. Atlas
+// command paths use OpenWithTLS so the explicit environment TLS policy always
+// applies. Open does not execute migrations.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, errors.New("DATABASE_URL is required")
