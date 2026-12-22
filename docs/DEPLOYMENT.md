@@ -197,7 +197,7 @@ docker compose run --rm migrate
 
 6. Start Atlas and verify `/readyz` and a known record. Run `docker compose exec -T atlas /atlas db-check` to verify effective runtime privileges.
 
-The provision service is idempotent in upgrade mode and preserves existing role passwords. It transfers application table and sequence ownership to the migration role; the database and `public` schema remain owned by the bootstrap role.
+The provision service is idempotent in upgrade mode and preserves existing role passwords. It transfers application table and sequence ownership to the migration role; the database and `public` schema remain owned by the bootstrap role. Provisioning revokes database `TEMPORARY` and `CREATE` from `PUBLIC` and revokes only schema `CREATE` from `PUBLIC`, preserving `PUBLIC` schema `USAGE` for unrelated roles. Revoking database `TEMPORARY` affects every user of the same database, so shared-database deployments require an explicit impact assessment before provisioning.
 
 Atlas is forward-only. If the database schema is newer than the application binary, startup fails safely instead of running with an unknown schema. Roll back the application image only when it supports the current schema; otherwise restore a compatible database. A database restore must be followed by `atlas migrate` and a probe check before routing traffic.
 

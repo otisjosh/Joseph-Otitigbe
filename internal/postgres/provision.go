@@ -151,7 +151,7 @@ func grantDatabaseAndSchema(ctx context.Context, tx pgx.Tx, options ProvisionOpt
 		`REVOKE TEMPORARY, CREATE ON DATABASE ` + database + ` FROM PUBLIC`,
 		`REVOKE ALL PRIVILEGES ON DATABASE ` + database + ` FROM ` + migration + `, ` + runtime,
 		`GRANT CONNECT ON DATABASE ` + database + ` TO ` + migration + `, ` + runtime,
-		`REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC`,
+		`REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
 		`REVOKE ALL PRIVILEGES ON SCHEMA public FROM ` + migration + `, ` + runtime,
 		`GRANT USAGE ON SCHEMA public TO ` + migration + `, ` + runtime,
 		`GRANT CREATE ON SCHEMA public TO ` + migration,

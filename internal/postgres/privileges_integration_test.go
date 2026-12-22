@@ -987,6 +987,73 @@ func TestPUBLICDatabasePrivilegesAreEffectiveAndChecked(t *testing.T) {
 	}
 }
 
+func TestProvisionPreservesPublicSchemaUsageForUnrelatedRole(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	unrelatedRole := "atlas_unrelated_" + randomSuffix(t)
+	unrelatedPassword := randomPassword(t)
+	if _, err := db.adminPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(unrelatedRole)+` LOGIN PASSWORD `+quoteLiteral(unrelatedPassword)); err != nil {
+		t.Fatalf("create unrelated role: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		_, _ = db.adminPool.Exec(cleanupCtx, `DROP ROLE IF EXISTS `+quoteIdentifier(unrelatedRole))
+	})
+	databaseAdmin, err := pgxpool.New(ctx, db.databaseURL)
+	if err != nil {
+		t.Fatalf("connect database admin for PUBLIC table grant: %v", err)
+	}
+	defer databaseAdmin.Close()
+	if _, err := databaseAdmin.Exec(ctx, `GRANT SELECT ON public.atlas_records TO PUBLIC`); err != nil {
+		t.Fatalf("grant PUBLIC table SELECT: %v", err)
+	}
+	unrelatedPool, err := pgxpool.New(ctx, replaceUserPassword(t, db.databaseURL, unrelatedRole, unrelatedPassword))
+	if err != nil {
+		t.Fatalf("connect unrelated role: %v", err)
+	}
+	defer unrelatedPool.Close()
+	if _, err := unrelatedPool.Exec(ctx, `SELECT count(*) FROM public.atlas_records`); err != nil {
+		t.Fatalf("unrelated role cannot use PUBLIC schema USAGE before provisioning: %v", err)
+	}
+
+	db.provision(t, ProvisionUpgrade, db.migPass, db.runPass)
+	var usage, create bool
+	if err := databaseAdmin.QueryRow(ctx, `SELECT has_schema_privilege($1, 'public', 'USAGE'), has_schema_privilege($1, 'public', 'CREATE')`, unrelatedRole).Scan(&usage, &create); err != nil {
+		t.Fatalf("inspect unrelated PUBLIC schema privileges: %v", err)
+	}
+	if !usage || create {
+		t.Fatalf("unrelated PUBLIC schema privileges = usage:%t create:%t, want usage:true create:false", usage, create)
+	}
+	if _, err := unrelatedPool.Exec(ctx, `SELECT count(*) FROM public.atlas_records`); err != nil {
+		t.Fatalf("unrelated role lost PUBLIC schema USAGE after provisioning: %v", err)
+	}
+	for _, role := range []string{db.migration, db.runtime} {
+		var roleUsage, explicitUsage bool
+		if err := databaseAdmin.QueryRow(ctx, `SELECT has_schema_privilege($1, 'public', 'USAGE'), EXISTS (
+			SELECT 1 FROM pg_namespace n, aclexplode(n.nspacl) acl
+			JOIN pg_roles grantee ON grantee.oid = acl.grantee
+			WHERE n.nspname = 'public' AND grantee.rolname = $1 AND acl.privilege_type = 'USAGE')`, role).Scan(&roleUsage, &explicitUsage); err != nil {
+			t.Fatalf("inspect %s schema USAGE: %v", role, err)
+		}
+		if !roleUsage || !explicitUsage {
+			t.Fatalf("%s schema USAGE = effective:%t explicit:%t, want both true", role, roleUsage, explicitUsage)
+		}
+	}
+	runtimePool, err := pgxpool.New(ctx, db.runtimeURL())
+	if err != nil {
+		t.Fatalf("connect runtime after provisioning: %v", err)
+	}
+	defer runtimePool.Close()
+	if _, err := runtimePool.Exec(ctx, `CREATE TABLE public.runtime_public_schema_probe (id integer)`); err == nil {
+		t.Fatal("runtime created a table in public after provisioning")
+	}
+}
+
 func TestFutureTableRequiresExplicitRuntimeGrant(t *testing.T) {
 	db := newProvisionTestDatabase(t)
 	db.provision(t, ProvisionFresh, db.migPass, db.runPass)

@@ -65,13 +65,16 @@ go run ./cmd/atlas migrate
 go run ./cmd/atlas db-check
 ```
 
-`provision` creates missing roles, sets role attributes, removes direct and
-PUBLIC database/schema privileges that are broader than the role model, and
-transfers ownership. It never resets an existing role password. It also removes
-unexpected migration-role memberships, preserves an unavoidable bootstrap
-creator `ADMIN` membership, and disables bootstrap `SET` access where
-PostgreSQL permissions allow it. If that access cannot be disabled, provisioning
-fails rather than reporting a false success.
+`provision` creates missing roles, sets role attributes, applies the database and
+schema privilege model, and transfers ownership. It revokes database `TEMPORARY`
+and `CREATE` from `PUBLIC`, but revokes only `CREATE` on schema `public` from
+`PUBLIC`; `PUBLIC` schema `USAGE` remains available to unrelated roles. It
+removes direct migration/runtime schema privileges before granting explicit
+`USAGE` to both roles and `CREATE` to the migration role. It never resets an
+existing role password. It also removes unexpected migration-role memberships,
+preserves an unavoidable bootstrap creator `ADMIN` membership, and disables
+bootstrap `SET` access where PostgreSQL permissions allow it. If that access
+cannot be disabled, provisioning fails rather than reporting a false success.
 
 ### Ownership transfer procedure
 
@@ -147,14 +150,20 @@ operator can use the same ordering.
    REVOKE TEMPORARY, CREATE ON DATABASE <database> FROM PUBLIC;
    REVOKE ALL PRIVILEGES ON DATABASE <database> FROM <migration_role>, <runtime_role>;
    GRANT CONNECT ON DATABASE <database> TO <migration_role>, <runtime_role>;
-   REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC;
+   REVOKE CREATE ON SCHEMA public FROM PUBLIC;
    REVOKE ALL PRIVILEGES ON SCHEMA public FROM <migration_role>, <runtime_role>;
    GRANT USAGE ON SCHEMA public TO <migration_role>, <runtime_role>;
    GRANT CREATE ON SCHEMA public TO <migration_role>;
    ```
 
    Revoke before granting. Runtime never receives schema `CREATE` or database
-   `CREATE`/`TEMPORARY`.
+   `CREATE`/`TEMPORARY`. Only schema `CREATE` is revoked from `PUBLIC`; `PUBLIC`
+   schema `USAGE` is preserved so unrelated roles in the database keep working.
+
+   Revoking database `TEMPORARY` and `CREATE` from `PUBLIC` affects every role
+   using that database, not only Atlas. Shared-database deployments require an
+   explicit impact assessment before provisioning: unrelated users that relied
+   on `PUBLIC` database `TEMPORARY` or `CREATE` will lose those capabilities.
 
 5. Run `atlas migrate`. It discovers sequence names from `pg_depend` and the
    PostgreSQL catalogs; it does not assume names such as `<table>_id_seq`.
