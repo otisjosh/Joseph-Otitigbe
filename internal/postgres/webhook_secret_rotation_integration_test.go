@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,22 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 		t.Fatalf("Create record error = %v", err)
 	}
 
+	badActor := int64(999999999)
+	if _, err := store.RotateEndpointSecret(ctx, endpoint.ID, "rolled-back-secret", &badActor); !errors.Is(err, webhooks.ErrUnavailable) {
+		t.Fatalf("rotation with invalid audit actor error = %v, want ErrUnavailable", err)
+	}
+	var storedSecret string
+	if err := pool.QueryRow(ctx, `SELECT secret FROM atlas_webhook_endpoints WHERE id = $1`, endpoint.ID).Scan(&storedSecret); err != nil {
+		t.Fatalf("read secret after failed rotation: %v", err)
+	}
+	if storedSecret != "old-secret" {
+		t.Fatalf("stored secret after failed audit = %q, want old-secret", storedSecret)
+	}
+	deliveries, err := store.ListDeliveries(ctx, endpoint.ID, 10)
+	if err != nil || len(deliveries) != 1 || deliveries[0].Status != "pending" {
+		t.Fatalf("deliveries after failed audit = %+v, error = %v, want one pending delivery", deliveries, err)
+	}
+
 	rotated, err := store.RotateEndpointSecret(ctx, endpoint.ID, "new-secret", nil)
 	if err != nil {
 		t.Fatalf("RotateEndpointSecret() error = %v", err)
@@ -37,7 +54,6 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 	if rotated.ID != endpoint.ID || !rotated.Active || rotated.UpdatedAt.Before(endpoint.UpdatedAt) {
 		t.Fatalf("rotated endpoint = %+v, want active endpoint %d", rotated, endpoint.ID)
 	}
-	var storedSecret string
 	if err := pool.QueryRow(ctx, `SELECT secret FROM atlas_webhook_endpoints WHERE id = $1`, endpoint.ID).Scan(&storedSecret); err != nil {
 		t.Fatalf("read stored secret: %v", err)
 	}
@@ -45,7 +61,7 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 		t.Fatalf("stored secret = %q, want new-secret", storedSecret)
 	}
 
-	deliveries, err := store.ListDeliveries(ctx, endpoint.ID, 10)
+	deliveries, err = store.ListDeliveries(ctx, endpoint.ID, 10)
 	if err != nil || len(deliveries) != 1 {
 		t.Fatalf("ListDeliveries() = %+v, error = %v, want one delivery", deliveries, err)
 	}
@@ -98,6 +114,14 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 	}
 	if auditCount != 2 {
 		t.Fatalf("secret rotation audit events = %d, want 2", auditCount)
+	}
+	var auditDetails string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(string_agg(details::text, ' '), '') FROM atlas_audit_events
+		WHERE action = 'webhook_endpoint.secret_rotated' AND resource_id = $1`, endpoint.ID).Scan(&auditDetails); err != nil {
+		t.Fatalf("read secret rotation audit details: %v", err)
+	}
+	if strings.Contains(auditDetails, "new-secret") || strings.Contains(auditDetails, "newer-secret") || strings.Contains(auditDetails, "rolled-back-secret") {
+		t.Fatalf("secret rotation audit details leaked a secret: %s", auditDetails)
 	}
 
 	if _, err := store.RotateEndpointSecret(ctx, 999999999, "missing", nil); !errors.Is(err, webhooks.ErrNotFound) {

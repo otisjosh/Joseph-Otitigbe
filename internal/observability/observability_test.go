@@ -71,12 +71,13 @@ func TestRequestLoggingGeneratesUniqueIDsAndRedactsSensitiveInput(t *testing.T) 
 
 func TestRouteTemplateMapsWebhookRoutes(t *testing.T) {
 	tests := map[string]string{
-		"/webhooks":              "/webhooks",
-		"/webhooks/7":            "/webhooks/{id}",
-		"/webhooks/7/deliveries": "/webhooks/{id}/deliveries",
-		"/records/7":             "/records/{id}",
-		"/api-keys/7/role":       "/api-keys/{id}/role",
-		"/unknown":               "unmatched",
+		"/webhooks":                 "/webhooks",
+		"/webhooks/7":               "/webhooks/{id}",
+		"/webhooks/7/deliveries":    "/webhooks/{id}/deliveries",
+		"/webhooks/7/rotate-secret": "/webhooks/{id}/rotate-secret",
+		"/records/7":                "/records/{id}",
+		"/api-keys/7/role":          "/api-keys/{id}/role",
+		"/unknown":                  "unmatched",
 	}
 	for path, want := range tests {
 		if got := routeTemplate(path); got != want {

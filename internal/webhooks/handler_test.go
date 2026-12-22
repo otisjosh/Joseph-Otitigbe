@@ -293,12 +293,15 @@ func TestHandlerRotatesEndpointSecret(t *testing.T) {
 	if recorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", recorder.Header().Get("Cache-Control"))
 	}
+	if recorder.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("Pragma = %q, want no-cache", recorder.Header().Get("Pragma"))
+	}
 	var rotated EndpointWithSecret
 	if err := json.Unmarshal(recorder.Body.Bytes(), &rotated); err != nil {
 		t.Fatalf("decode rotate response: %v", err)
 	}
-	if rotated.ID != 1 || rotated.Secret == "" {
-		t.Fatalf("rotated endpoint = %+v, want endpoint 1 with a secret", rotated)
+	if rotated.ID != 1 || len(rotated.Secret) != 43 {
+		t.Fatalf("rotated endpoint = %+v, want endpoint 1 with a 43-character secret", rotated)
 	}
 	if store.rotatedSecret != rotated.Secret || store.rotatedID != 1 {
 		t.Fatalf("stored rotation = %q/%d, want response secret for endpoint 1", store.rotatedSecret, store.rotatedID)

@@ -399,13 +399,19 @@ func TestAPIRouteContract(t *testing.T) {
 	}
 	rotatePath := fmt.Sprintf("/webhooks/%d/rotate-secret", webhookEndpoint.ID)
 	rotated := request(http.MethodPost, rotatePath, adminToken, "")
-	if rotated.Code != http.StatusOK || rotated.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("POST rotate-secret = %d Cache-Control=%q body=%s, want 200 no-store", rotated.Code, rotated.Header().Get("Cache-Control"), rotated.Body.String())
+	if rotated.Code != http.StatusOK || rotated.Header().Get("Cache-Control") != "no-store" || rotated.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("POST rotate-secret = %d Cache-Control=%q Pragma=%q body=%s, want 200 no-store/no-cache", rotated.Code, rotated.Header().Get("Cache-Control"), rotated.Header().Get("Pragma"), rotated.Body.String())
 	}
 	var rotatedEndpoint webhooks.EndpointWithSecret
-	if err := json.Unmarshal(rotated.Body.Bytes(), &rotatedEndpoint); err != nil || rotatedEndpoint.ID != webhookEndpoint.ID || rotatedEndpoint.Secret == "" || rotatedEndpoint.Secret == webhookEndpoint.Secret {
+	if err := json.Unmarshal(rotated.Body.Bytes(), &rotatedEndpoint); err != nil || rotatedEndpoint.ID != webhookEndpoint.ID || len(rotatedEndpoint.Secret) != 43 || rotatedEndpoint.Secret == webhookEndpoint.Secret {
 		t.Fatalf("rotate-secret response invalid: err=%v endpoint=%+v", err, rotatedEndpoint)
 	}
+	rotatedGet := request(http.MethodGet, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
+	if rotatedGet.Code != http.StatusOK || strings.Contains(rotatedGet.Body.String(), rotatedEndpoint.Secret) {
+		t.Fatalf("GET endpoint after rotation = %d body=%s, want 200 without the signing secret", rotatedGet.Code, rotatedGet.Body.String())
+	}
+	assertError(request(http.MethodPost, rotatePath, writerToken, ""), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodPost, rotatePath, readerToken, ""), http.StatusForbidden, "permission_denied")
 	rotateMethod := request(http.MethodGet, rotatePath, adminToken, "")
 	assertError(rotateMethod, http.StatusMethodNotAllowed, "method_not_allowed")
 	if rotateMethod.Header().Get("Allow") != http.MethodPost {

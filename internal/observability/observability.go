@@ -97,6 +97,9 @@ func routeTemplate(path string) string {
 	}
 	if strings.HasPrefix(path, "/webhooks/") {
 		suffix := strings.TrimPrefix(path, "/webhooks/")
+		if strings.HasSuffix(suffix, "/rotate-secret") {
+			return "/webhooks/{id}/rotate-secret"
+		}
 		if strings.HasSuffix(suffix, "/deliveries") {
 			return "/webhooks/{id}/deliveries"
 		}

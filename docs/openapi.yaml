@@ -922,7 +922,7 @@ paths:
                 created_at: '2026-01-01T12:00:00Z'
                 updated_at: '2026-01-01T12:00:00Z'
                 created_by_key_id: 3
-                secret: whsec_example
+                secret: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
         '400':
           description: Invalid JSON, endpoint fields, event type, or destination URL.
           $ref: '#/components/responses/BadRequest'
@@ -1075,16 +1075,30 @@ paths:
       summary: Rotate a webhook signing secret
       description: |
         Requires keys:manage. Generates a new HMAC signing secret and returns it
-        exactly once with Cache-Control no-store. Pending and in-flight
-        deliveries are marked failed with "secret rotated" because they may have
-        been queued for the previous secret; replay them after the receiver is
-        updated. Inactive endpoints return 409 webhook_inactive.
+        only in this response with Cache-Control no-store and Pragma no-cache.
+        Pending and in-flight deliveries are marked failed with "secret rotated"
+        because they may have been queued for the previous secret; replay them
+        after the receiver is updated. A request already in progress can still
+        reach the receiver signed with the previous secret, so accept the old
+        secret briefly during a rotation. If this response is lost, rotate again
+        because the new secret cannot be retrieved later. Concurrent rotations
+        are last-write-wins. Inactive endpoints return 409 webhook_inactive.
       responses:
         '200':
           description: The endpoint metadata with the new signing secret.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              description: Always no-store.
+              schema:
+                type: string
+                example: no-store
+            Pragma:
+              description: Always no-cache.
+              schema:
+                type: string
+                example: no-cache
           content:
             application/json:
               schema:
@@ -1676,7 +1690,9 @@ components:
           properties:
             secret:
               type: string
-              description: HMAC signing secret, returned once only.
+              minLength: 43
+              maxLength: 43
+              description: 256-bit HMAC signing secret encoded as unpadded base64url. Returned only in the creation or rotation response; store it securely.
       unevaluatedProperties: false
     WebhookEndpointList:
       type: object
