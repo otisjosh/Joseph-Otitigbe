@@ -25,6 +25,12 @@ Use separate settings for each connection. `migrate` never falls back to
 | `DATABASE_URL` | the HTTP server, `atlas provision-key`, and `atlas db-check` |
 | `ATLAS_DATABASE_SSL_MODE` | all Atlas database connections |
 | `ATLAS_DATABASE_CA_CERT` | all Atlas database connections using `verify-full` |
+| `ATLAS_DB_POOL_MAX_CONNS` | all Atlas database connections |
+| `ATLAS_DB_POOL_MIN_CONNS` | all Atlas database connections |
+| `ATLAS_DB_POOL_MAX_CONN_LIFETIME` | all Atlas database connections |
+| `ATLAS_DB_POOL_MAX_CONN_IDLE_TIME` | all Atlas database connections |
+| `ATLAS_DB_POOL_HEALTH_CHECK_PERIOD` | all Atlas database connections |
+| `ATLAS_DB_CONNECT_TIMEOUT` | all Atlas database connections |
 
 The role names are configured with `ATLAS_BOOTSTRAP_ROLE`,
 `ATLAS_MIGRATION_ROLE`, and `ATLAS_RUNTIME_ROLE`. They must be three different
@@ -52,10 +58,28 @@ TLS policy applies to `DATABASE_URL`, `ATLAS_MIGRATION_DATABASE_URL`, and
 the private Compose network. It is not a production option. A URL
 `sslmode=disable` does not override the environment TLS mode.
 
+### PostgreSQL connection pool
+
+The pool settings are shared by every database command and do not change role
+separation. Defaults are `MAX_CONNS=5`, `MIN_CONNS=0`, `MAX_CONN_LIFETIME=30m`,
+`MAX_CONN_IDLE_TIME=5m`, `HEALTH_CHECK_PERIOD=30s`, and
+`CONNECT_TIMEOUT=5s`. The maximum is per Atlas process; for one application
+instance the runtime budget is five connections. Keep `MIN_CONNS=0` unless idle
+connections are demonstrably necessary. Size the pool against the managed
+database connection limit and reserve capacity for migration, provisioning,
+`db-check`, administration, monitoring, and headroom. Environment pool values
+override `pool_*` URL parameters. See [DEPLOYMENT.md](DEPLOYMENT.md#postgresql-connection-pool).
+
 ## Fresh installation
 
 ```sh
 export ATLAS_DATABASE_SSL_MODE=disable # local PostgreSQL only
+export ATLAS_DB_POOL_MAX_CONNS=5
+export ATLAS_DB_POOL_MIN_CONNS=0
+export ATLAS_DB_POOL_MAX_CONN_LIFETIME=30m
+export ATLAS_DB_POOL_MAX_CONN_IDLE_TIME=5m
+export ATLAS_DB_POOL_HEALTH_CHECK_PERIOD=30s
+export ATLAS_DB_CONNECT_TIMEOUT=5s
 export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://atlas:<bootstrap-password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<migration-password>@localhost:5432/atlas?sslmode=disable'
 export DATABASE_URL='postgres://atlas_runtime:<runtime-password>@localhost:5432/atlas?sslmode=disable'

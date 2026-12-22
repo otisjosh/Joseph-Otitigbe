@@ -130,9 +130,9 @@ func (c DatabaseTLSConfig) Apply(config *pgxpool.Config) error {
 	}
 }
 
-// OpenWithTLS parses the URL, applies the explicit TLS policy, and verifies
-// connectivity. It never retries with a weaker TLS mode.
-func OpenWithTLS(ctx context.Context, databaseURL string, tlsConfig DatabaseTLSConfig) (*pgxpool.Pool, error) {
+// OpenWithTLS parses the URL, applies the explicit TLS and pool policies, and
+// verifies connectivity. It never retries with a weaker TLS mode.
+func OpenWithTLS(ctx context.Context, databaseURL string, tlsConfig DatabaseTLSConfig, poolConfig DatabasePoolConfig) (*pgxpool.Pool, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, errors.New("DATABASE_URL is required")
 	}
@@ -142,6 +142,9 @@ func OpenWithTLS(ctx context.Context, databaseURL string, tlsConfig DatabaseTLSC
 	}
 	if err := tlsConfig.Apply(config); err != nil {
 		return nil, fmt.Errorf("configure PostgreSQL TLS: %w", err)
+	}
+	if err := poolConfig.Apply(config); err != nil {
+		return nil, fmt.Errorf("configure PostgreSQL pool: %w", err)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

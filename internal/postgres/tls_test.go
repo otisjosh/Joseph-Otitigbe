@@ -370,7 +370,7 @@ func TestOpenWithTLSVerifiesTrustedPostgreSQLServer(t *testing.T) {
 	config := testDatabaseTLSConfig(t, DatabaseSSLModeVerifyFull, material.caPEM)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool, err := OpenWithTLS(ctx, postgresProxyURL(t, databaseURL, proxy), config)
+	pool, err := OpenWithTLS(ctx, postgresProxyURL(t, databaseURL, proxy), config, DefaultDatabasePoolConfig())
 	if err != nil {
 		t.Fatalf("OpenWithTLS() with trusted CA error = %v", err)
 	}
@@ -395,7 +395,7 @@ func TestOpenWithTLSRejectsUntrustedPostgreSQLServer(t *testing.T) {
 	config := testDatabaseTLSConfig(t, DatabaseSSLModeVerifyFull, trusted.caPEM)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	pool, err := OpenWithTLS(ctx, postgresProxyURL(t, databaseURL, proxy), config)
+	pool, err := OpenWithTLS(ctx, postgresProxyURL(t, databaseURL, proxy), config, DefaultDatabasePoolConfig())
 	if err == nil {
 		pool.Close()
 		t.Fatal("OpenWithTLS() accepted an untrusted PostgreSQL certificate")

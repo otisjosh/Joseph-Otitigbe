@@ -10,8 +10,10 @@ import (
 )
 
 // Open is the URL-driven helper used by integration tests and tooling. Atlas
-// command paths use OpenWithTLS so the explicit environment TLS policy always
-// applies. Open does not execute migrations.
+// command paths use OpenWithTLS so the explicit environment TLS and pool
+// policies always apply. Open still applies the conservative default pool
+// policy, but it honors the URL's TLS settings for local tooling. Open does not
+// execute migrations.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, errors.New("DATABASE_URL is required")
@@ -19,6 +21,9 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	if err := DefaultDatabasePoolConfig().Apply(config); err != nil {
+		return nil, fmt.Errorf("configure PostgreSQL pool: %w", err)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

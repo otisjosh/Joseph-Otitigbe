@@ -164,6 +164,39 @@ func TestOpenDatabaseURLAcceptsSupportedSchema(t *testing.T) {
 	opened.Close()
 }
 
+func TestOpenDatabaseURLWithTLSAppliesPoolConfig(t *testing.T) {
+	databaseURL := mainSchemaURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	migrationPool, err := postgres.Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("open migration pool: %v", err)
+	}
+	if _, err := postgres.Migrate(ctx, migrationPool, postgres.DefaultMigrationOptions()); err != nil {
+		migrationPool.Close()
+		t.Fatalf("migrate application-test schema: %v", err)
+	}
+	migrationPool.Close()
+
+	poolConfig := postgres.DefaultDatabasePoolConfig()
+	poolConfig.MaxConns = 2
+	poolConfig.MinConns = 0
+	poolConfig.MaxConnLifetime = 10 * time.Minute
+	poolConfig.MaxConnIdleTime = 2 * time.Minute
+	poolConfig.HealthCheckPeriod = 10 * time.Second
+	poolConfig.ConnectTimeout = 3 * time.Second
+	_, _, opened, err := openDatabaseURLWithTLS(ctx, databaseURL, postgres.DatabaseTLSConfig{Mode: postgres.DatabaseSSLModeDisable}, poolConfig)
+	if err != nil {
+		t.Fatalf("openDatabaseURLWithTLS() error = %v", err)
+	}
+	defer opened.Close()
+	got := opened.Config()
+	if got.MaxConns != poolConfig.MaxConns || got.MinConns != poolConfig.MinConns || got.MaxConnLifetime != poolConfig.MaxConnLifetime || got.MaxConnIdleTime != poolConfig.MaxConnIdleTime || got.HealthCheckPeriod != poolConfig.HealthCheckPeriod || got.ConnConfig.ConnectTimeout != poolConfig.ConnectTimeout {
+		t.Fatalf("runtime pool config = %+v, want %+v", got, poolConfig)
+	}
+}
+
 func TestOpenDatabaseURLRejectsNewerSchema(t *testing.T) {
 	databaseURL := mainSchemaURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -283,6 +316,7 @@ func TestMigrateDatabaseCommand(t *testing.T) {
 	t.Setenv("ATLAS_RUNTIME_ROLE", testRoleSetting("ATLAS_RUNTIME_ROLE", "atlas_runtime"))
 	t.Setenv("ATLAS_DATABASE_NAME", mainDatabaseName(t, databaseURL))
 	t.Setenv("ATLAS_MIGRATION_TIMEOUT", "30s")
+	t.Setenv("ATLAS_DB_POOL_MAX_CONNS", "2")
 
 	if err := migrateDatabase(nil); err != nil {
 		t.Fatalf("first migrateDatabase() error = %v", err)
