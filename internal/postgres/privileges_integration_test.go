@@ -462,6 +462,121 @@ WHERE member.rolname = $1 AND target.rolname = $2`, legacy, db.migration).Scan(&
 	db.verifyRuntime(t)
 }
 
+func TestCleanupRejectsCreatorMembershipWithSetEnabled(t *testing.T) {
+	adminURL := os.Getenv("ATLAS_TEST_ADMIN_DATABASE_URL")
+	if adminURL == "" {
+		adminURL = os.Getenv("DATABASE_URL")
+	}
+	if adminURL == "" {
+		t.Skip("DATABASE_URL is not set; PostgreSQL privilege integration test skipped")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	adminPool, err := pgxpool.New(ctx, adminURL)
+	if err != nil {
+		t.Fatalf("connect creator-membership test admin database: %v", err)
+	}
+	suffix := randomSuffix(t)
+	creatorRole := "atlas_creator_boot_" + suffix
+	migrationRole := "atlas_creator_mig_" + suffix
+	creatorPassword := randomPassword(t)
+	migrationPassword := randomPassword(t)
+	if _, err := adminPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(creatorRole)+` LOGIN PASSWORD `+quoteLiteral(creatorPassword)+
+		` CREATEROLE NOSUPERUSER NOCREATEDB NOBYPASSRLS NOINHERIT`); err != nil {
+		adminPool.Close()
+		t.Skipf("creator-membership role creation unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		for _, role := range []string{migrationRole, creatorRole} {
+			_, _ = adminPool.Exec(cleanupCtx, `DROP ROLE IF EXISTS `+quoteIdentifier(role))
+		}
+		adminPool.Close()
+	})
+
+	creatorPool, err := pgxpool.New(ctx, replaceUserPassword(t, adminURL, creatorRole, creatorPassword))
+	if err != nil {
+		t.Fatalf("connect creator-membership database: %v", err)
+	}
+	defer creatorPool.Close()
+	if _, err := creatorPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(migrationRole)+` LOGIN PASSWORD `+quoteLiteral(migrationPassword)+
+		` NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`); err != nil {
+		t.Fatalf("create migration role as creator: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `GRANT `+quoteIdentifier(migrationRole)+` TO `+quoteIdentifier(creatorRole)+` WITH ADMIN TRUE, INHERIT FALSE, SET TRUE`); err != nil {
+		t.Fatalf("enable creator ADMIN and SET membership: %v", err)
+	}
+
+	tx, err := creatorPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin creator cleanup transaction: %v", err)
+	}
+	err = cleanupMigrationMemberships(ctx, tx, migrationRole, creatorRole)
+	_ = tx.Rollback(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "cannot disable SET") {
+		t.Fatalf("cleanupMigrationMemberships() error = %v, want grantor restriction error", err)
+	}
+	var grantor string
+	var admin, inherit, set bool
+	if err := adminPool.QueryRow(ctx, `SELECT grantor.rolname, m.admin_option, m.inherit_option, m.set_option
+FROM pg_auth_members m
+JOIN pg_roles member ON member.oid = m.member
+JOIN pg_roles target ON target.oid = m.roleid
+JOIN pg_roles grantor ON grantor.oid = m.grantor
+WHERE member.rolname = $1 AND target.rolname = $2`, creatorRole, migrationRole).Scan(&grantor, &admin, &inherit, &set); err != nil {
+		t.Fatalf("inspect creator membership after failure: %v", err)
+	}
+	if !admin || !set || inherit {
+		t.Fatalf("creator membership after failed cleanup = admin:%t inherit:%t set:%t grantor:%s", admin, inherit, set, grantor)
+	}
+	var canSet bool
+	if err := adminPool.QueryRow(ctx, `SELECT pg_has_role($1, $2, 'SET')`, creatorRole, migrationRole).Scan(&canSet); err != nil {
+		t.Fatalf("inspect creator SET capability: %v", err)
+	}
+	if !canSet {
+		t.Fatal("creator membership unexpectedly lost SET access")
+	}
+}
+
+func TestProvisionDisablesBootstrapSetAndPreservesAdmin(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var superuser bool
+	if err := db.adminPool.QueryRow(ctx, `SELECT rolsuper FROM pg_roles WHERE rolname = $1`, db.adminRole).Scan(&superuser); err != nil {
+		t.Fatalf("inspect bootstrap superuser attribute: %v", err)
+	}
+	if !superuser {
+		t.Skip("bootstrap admin role is not a superuser; SET option update requires superuser")
+	}
+	if _, err := db.adminPool.Exec(ctx, `GRANT `+quoteIdentifier(db.migration)+` TO `+quoteIdentifier(db.adminRole)+` WITH ADMIN TRUE, INHERIT FALSE, SET TRUE`); err != nil {
+		t.Fatalf("enable bootstrap ADMIN and SET membership: %v", err)
+	}
+	db.provision(t, ProvisionUpgrade, db.migPass, db.runPass)
+	assertBootstrapMembership := func() {
+		t.Helper()
+		var grantor string
+		var admin, inherit, set bool
+		if err := db.adminPool.QueryRow(ctx, `SELECT grantor.rolname, m.admin_option, m.inherit_option, m.set_option
+FROM pg_auth_members m
+JOIN pg_roles member ON member.oid = m.member
+JOIN pg_roles target ON target.oid = m.roleid
+JOIN pg_roles grantor ON grantor.oid = m.grantor
+WHERE member.rolname = $1 AND target.rolname = $2`, db.adminRole, db.migration).Scan(&grantor, &admin, &inherit, &set); err != nil {
+			t.Fatalf("inspect bootstrap membership: %v", err)
+		}
+		if !admin || inherit || set {
+			t.Fatalf("bootstrap membership = admin:%t inherit:%t set:%t grantor:%s", admin, inherit, set, grantor)
+		}
+	}
+	assertBootstrapMembership()
+	db.provision(t, ProvisionUpgrade, db.migPass, db.runPass)
+	assertBootstrapMembership()
+}
+
 func TestProvisionUpgradeWithNonSuperuserBootstrap(t *testing.T) {
 	adminURL := os.Getenv("ATLAS_TEST_ADMIN_DATABASE_URL")
 	if adminURL == "" {

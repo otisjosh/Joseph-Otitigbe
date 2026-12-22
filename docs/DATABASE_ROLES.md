@@ -68,8 +68,10 @@ go run ./cmd/atlas db-check
 `provision` creates missing roles, sets role attributes, removes direct and
 PUBLIC database/schema privileges that are broader than the role model, and
 transfers ownership. It never resets an existing role password. It also removes
-unexpected migration-role memberships, except the bootstrap creator membership
-required to administer the role on PostgreSQL versions that create it.
+unexpected migration-role memberships, preserves an unavoidable bootstrap
+creator `ADMIN` membership, and disables bootstrap `SET` access where
+PostgreSQL permissions allow it. If that access cannot be disabled, provisioning
+fails rather than reporting a false success.
 
 ### Ownership transfer procedure
 
@@ -122,9 +124,22 @@ operator can use the same ordering.
 
    PostgreSQL records the creating role as an `ADMIN` member of a new role. A
    non-superuser bootstrap cannot remove a creator membership whose grantor is
-   recorded as the bootstrap superuser. Provisioning removes its `SET` access
-   and all temporary memberships, but strict zero-membership provisioning
-   requires a superuser bootstrap or a platform-managed role setup.
+   recorded as the bootstrap superuser. Provisioning preserves that unavoidable
+   `ADMIN` membership and independently updates `SET` with:
+
+   ```sql
+   GRANT <migration_role> TO <bootstrap_role>
+     WITH ADMIN <existing_admin>, INHERIT <existing_inherit>, SET FALSE;
+   ```
+
+   It verifies every bootstrap membership row has `set_option = false` and, for
+   a non-superuser bootstrap, verifies
+   `pg_has_role(<bootstrap_role>, <migration_role>, 'SET') = false`. A superuser
+   always has inherent `SET` capability, so its catalog state is verified
+   instead. If a non-superuser bootstrap cannot update a `SET`-enabled
+   membership because its grantor is another role, provisioning fails rather
+   than claiming that `SET` was removed. Repeat provisioning preserves the
+   creator `ADMIN` membership with `SET` disabled.
 
 4. Apply the privilege order explicitly:
 

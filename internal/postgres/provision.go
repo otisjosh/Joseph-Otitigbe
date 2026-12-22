@@ -353,7 +353,81 @@ func cleanupMigrationMemberships(ctx context.Context, tx pgx.Tx, migrationRole, 
 			return fmt.Errorf("revoke migration membership in %q: %w", target, err)
 		}
 	}
+	return disableBootstrapSetAccess(ctx, tx, bootstrapRole, migrationRole)
+}
+
+type membershipGrant struct {
+	grantor string
+	admin   bool
+	inherit bool
+	set     bool
+}
+
+func disableBootstrapSetAccess(ctx context.Context, tx pgx.Tx, bootstrapRole, migrationRole string) error {
+	grants, err := bootstrapMigrationGrants(ctx, tx, bootstrapRole, migrationRole)
+	if err != nil {
+		return err
+	}
+	var currentUser string
+	var currentSuperuser bool
+	if err := tx.QueryRow(ctx, `SELECT current_user, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)`).Scan(&currentUser, &currentSuperuser); err != nil {
+		return fmt.Errorf("inspect provisioning role for bootstrap membership cleanup: %w", err)
+	}
+	for _, grant := range grants {
+		if !grant.set {
+			continue
+		}
+		if grant.grantor != currentUser && !currentSuperuser {
+			return fmt.Errorf("bootstrap membership in %q has SET enabled and was granted by %q; role %q cannot disable SET without superuser privileges", migrationRole, grant.grantor, currentUser)
+		}
+		if _, err := tx.Exec(ctx, `GRANT `+quoteIdentifier(migrationRole)+` TO `+quoteIdentifier(bootstrapRole)+` WITH ADMIN `+sqlBool(grant.admin)+`, INHERIT `+sqlBool(grant.inherit)+`, SET FALSE`); err != nil {
+			return fmt.Errorf("disable SET on bootstrap membership in %q: %w", migrationRole, err)
+		}
+	}
+
+	grants, err = bootstrapMigrationGrants(ctx, tx, bootstrapRole, migrationRole)
+	if err != nil {
+		return err
+	}
+	for _, grant := range grants {
+		if grant.set {
+			return fmt.Errorf("bootstrap membership in %q still has SET enabled after cleanup", migrationRole)
+		}
+	}
+	var canSet bool
+	if err := tx.QueryRow(ctx, `SELECT pg_has_role($1, $2, 'SET')`, bootstrapRole, migrationRole).Scan(&canSet); err != nil {
+		return fmt.Errorf("inspect effective bootstrap SET capability: %w", err)
+	}
+	if canSet && !currentSuperuser {
+		return fmt.Errorf("bootstrap role %q still has effective SET access to %q after cleanup", bootstrapRole, migrationRole)
+	}
 	return nil
+}
+
+func bootstrapMigrationGrants(ctx context.Context, queryer schemaQueryer, bootstrapRole, migrationRole string) ([]membershipGrant, error) {
+	rows, err := queryer.Query(ctx, `SELECT grantor.rolname, m.admin_option, m.inherit_option, m.set_option
+		FROM pg_auth_members m
+		JOIN pg_roles member ON member.oid = m.member
+		JOIN pg_roles target ON target.oid = m.roleid
+		JOIN pg_roles grantor ON grantor.oid = m.grantor
+		WHERE member.rolname = $1 AND target.rolname = $2
+		ORDER BY grantor.rolname`, bootstrapRole, migrationRole)
+	if err != nil {
+		return nil, fmt.Errorf("inspect bootstrap membership in migration role: %w", err)
+	}
+	defer rows.Close()
+	var grants []membershipGrant
+	for rows.Next() {
+		var grant membershipGrant
+		if err := rows.Scan(&grant.grantor, &grant.admin, &grant.inherit, &grant.set); err != nil {
+			return nil, fmt.Errorf("scan bootstrap membership in migration role: %w", err)
+		}
+		grants = append(grants, grant)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("inspect bootstrap membership in migration role: %w", err)
+	}
+	return grants, nil
 }
 
 func transferRelations(ctx context.Context, tx pgx.Tx, kind string, relations []relationOwner, targetRole string) error {
