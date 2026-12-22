@@ -137,6 +137,8 @@ func (h *Handler) manageEndpoint(w http.ResponseWriter, r *http.Request) {
 		h.deleteEndpoint(w, r, id)
 	case len(parts) == 2 && parts[1] == "deliveries" && r.Method == http.MethodGet:
 		h.listDeliveries(w, r, id)
+	case len(parts) == 2 && parts[1] == "rotate-secret" && r.Method == http.MethodPost:
+		h.rotateSecret(w, r, id)
 	case len(parts) == 4 && parts[1] == "deliveries" && parts[3] == "replay":
 		deliveryID, err := parseWebhookID(parts[2])
 		if err != nil {
@@ -152,6 +154,8 @@ func (h *Handler) manageEndpoint(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "GET, PATCH, DELETE")
 	case len(parts) == 2 && parts[1] == "deliveries":
 		methodNotAllowed(w, http.MethodGet)
+	case len(parts) == 2 && parts[1] == "rotate-secret":
+		methodNotAllowed(w, http.MethodPost)
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "resource not found")
 	}
@@ -218,6 +222,33 @@ func (h *Handler) updateEndpoint(w http.ResponseWriter, r *http.Request, id int6
 		return
 	}
 	writeJSON(w, http.StatusOK, endpoint)
+}
+
+func (h *Handler) rotateSecret(w http.ResponseWriter, r *http.Request, id int64) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication_required", "an administrator API key is required")
+		return
+	}
+	secret, err := GenerateSecret()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to rotate webhook secret")
+		return
+	}
+	actorID := principal.KeyID
+	endpoint, err := h.store.RotateEndpointSecret(r.Context(), id, secret, &actorID)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		writeError(w, http.StatusNotFound, "webhook_not_found", "webhook endpoint not found")
+	case errors.Is(err, ErrEndpointInactive):
+		writeError(w, http.StatusConflict, "webhook_inactive", "webhook endpoint is inactive")
+	case err != nil:
+		writeStoreError(w, err)
+	default:
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		writeJSON(w, http.StatusOK, EndpointWithSecret{Endpoint: endpoint, Secret: secret})
+	}
 }
 
 func (h *Handler) deleteEndpoint(w http.ResponseWriter, r *http.Request, id int64) {

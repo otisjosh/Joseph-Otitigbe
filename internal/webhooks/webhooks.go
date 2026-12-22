@@ -115,6 +115,7 @@ type Store interface {
 	ListEndpoints(ctx context.Context) ([]Endpoint, error)
 	GetEndpoint(ctx context.Context, id int64) (Endpoint, error)
 	UpdateEndpoint(ctx context.Context, id int64, update EndpointUpdate, actorID *int64) (Endpoint, error)
+	RotateEndpointSecret(ctx context.Context, id int64, secret string, actorID *int64) (Endpoint, error)
 	DeleteEndpoint(ctx context.Context, id int64, actorID *int64) (Endpoint, error)
 	ListDeliveries(ctx context.Context, endpointID int64, limit int) ([]Delivery, error)
 	ReplayDelivery(ctx context.Context, endpointID, deliveryID int64) (Delivery, error)

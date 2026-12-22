@@ -397,6 +397,28 @@ func TestAPIRouteContract(t *testing.T) {
 	if err := json.Unmarshal(replay.Body.Bytes(), &replayed); err != nil || replayed.ID != deliveryID || replayed.Status != "pending" || replayed.Attempts != 0 {
 		t.Fatalf("replay response invalid: err=%v delivery=%+v", err, replayed)
 	}
+	rotatePath := fmt.Sprintf("/webhooks/%d/rotate-secret", webhookEndpoint.ID)
+	rotated := request(http.MethodPost, rotatePath, adminToken, "")
+	if rotated.Code != http.StatusOK || rotated.Header().Get("Cache-Control") != "no-store" || rotated.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("POST rotate-secret = %d Cache-Control=%q Pragma=%q body=%s, want 200 no-store/no-cache", rotated.Code, rotated.Header().Get("Cache-Control"), rotated.Header().Get("Pragma"), rotated.Body.String())
+	}
+	var rotatedEndpoint webhooks.EndpointWithSecret
+	if err := json.Unmarshal(rotated.Body.Bytes(), &rotatedEndpoint); err != nil || rotatedEndpoint.ID != webhookEndpoint.ID || len(rotatedEndpoint.Secret) != 43 || rotatedEndpoint.Secret == webhookEndpoint.Secret {
+		t.Fatalf("rotate-secret response invalid: err=%v endpoint=%+v", err, rotatedEndpoint)
+	}
+	rotatedGet := request(http.MethodGet, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
+	if rotatedGet.Code != http.StatusOK || strings.Contains(rotatedGet.Body.String(), rotatedEndpoint.Secret) {
+		t.Fatalf("GET endpoint after rotation = %d body=%s, want 200 without the signing secret", rotatedGet.Code, rotatedGet.Body.String())
+	}
+	assertError(request(http.MethodPost, rotatePath, writerToken, ""), http.StatusForbidden, "permission_denied")
+	assertError(request(http.MethodPost, rotatePath, readerToken, ""), http.StatusForbidden, "permission_denied")
+	rotateMethod := request(http.MethodGet, rotatePath, adminToken, "")
+	assertError(rotateMethod, http.StatusMethodNotAllowed, "method_not_allowed")
+	if rotateMethod.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET rotate-secret Allow = %q, want POST", rotateMethod.Header().Get("Allow"))
+	}
+	assertError(request(http.MethodPost, "/webhooks/bad-id/rotate-secret", adminToken, ""), http.StatusBadRequest, "invalid_webhook_id")
+	assertError(request(http.MethodPost, "/webhooks/999999999/rotate-secret", adminToken, ""), http.StatusNotFound, "webhook_not_found")
 	webhookDeleted := request(http.MethodDelete, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
 	if webhookDeleted.Code != http.StatusOK || !strings.Contains(webhookDeleted.Body.String(), `"active":false`) {
 		t.Fatalf("DELETE /webhooks/{id} = %d body=%s, want inactive endpoint", webhookDeleted.Code, webhookDeleted.Body.String())
@@ -414,6 +436,7 @@ func TestAPIRouteContract(t *testing.T) {
 		}
 	}
 	assertError(request(http.MethodPost, replayPath, adminToken, ""), http.StatusConflict, "webhook_inactive")
+	assertError(request(http.MethodPost, rotatePath, adminToken, ""), http.StatusConflict, "webhook_inactive")
 	reactivated := request(http.MethodPatch, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, `{"active":true}`)
 	if reactivated.Code != http.StatusOK {
 		t.Fatalf("PATCH /webhooks/{id} reactivate = %d body=%s, want 200", reactivated.Code, reactivated.Body.String())

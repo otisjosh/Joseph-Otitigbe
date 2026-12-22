@@ -4,7 +4,7 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 
 ## Prerequisites
 
-- Go 1.26.11 or newer.
+- Go 1.26.12 or newer.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - A PostgreSQL database role authorized to create Atlas tables, indexes, and migration metadata.
 
@@ -112,13 +112,13 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 - `GET /records` supports case-insensitive search and filters, ascending or descending creation-time order, and opaque cursor pagination. `PATCH /records/{id}` updates name or email, and `DELETE /records/{id}` removes a record.
 - `GET /audit-logs` supports action, resource type, actor key, outcome, and inclusive time-range filters alongside cursor pagination.
 - `GET /api-keys` supports role and lifecycle-state filters plus ID-cursor pagination, so large key inventories can be inspected without loading every key at once. Admins can extend or clear an active key's expiry with `PATCH /api-keys/{id}/expiry` without rotating its secret.
-- Admins can register webhook endpoints with `POST /webhooks`; `record.created`, `record.updated`, and `record.deleted` events are delivered with HMAC-SHA256 signatures and bounded retries. `PATCH /webhooks/{id}` updates a name, URL, event subscription, or active state without rotating the signing secret.
+- Admins can register webhook endpoints with `POST /webhooks`; `record.created`, `record.updated`, and `record.deleted` events are delivered with HMAC-SHA256 signatures and bounded retries. `PATCH /webhooks/{id}` updates a name, URL, event subscription, or active state without rotating the signing secret, and `POST /webhooks/{id}/rotate-secret` replaces the secret and returns it once.
 - Failed or succeeded webhook deliveries can be replayed with `POST /webhooks/{id}/deliveries/{deliveryID}/replay`; the original event ID and payload are preserved for idempotent consumers.
 - Structured JSON logs include method, route template, status, duration, and request ID. Logs exclude raw paths, query strings, headers, request bodies, credentials, API keys, and record fields.
 
 All routes except the two public probes require a bearer API key. Reader keys retrieve records; writer keys retrieve, create, update, and delete records; admins manage API keys, built-in roles, audit logs, and webhook endpoints. Permissions are predefined. The last active administrator cannot be revoked or downgraded. Admins can rotate keys with `POST /api-keys/{id}/rotate`; rotation atomically creates a new one-time credential and revokes its source key. The role and expiry are inherited unless explicitly replaced, and an expiry is never silently removed.
 
-Successful record creation, update, and deletion, plus API-key creation, rotation, role changes, expiry changes, and revocations, are recorded transactionally in the audit table. Expiry changes are recorded as `api_key.expiry_changed` with the new timestamp or `none`. Webhook endpoint creation, update, and deactivation are also recorded, and webhook delivery replays are recorded as `webhook_delivery.replayed` with the delivery ID in details. Authentication attempts are also recorded as `authentication.attempt` events with an outcome, request ID, and bounded reason; successful events carry the key ID, while failures omit it. To keep failed-authentication floods from creating unbounded audit work, Atlas samples authentication events in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never persisted. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
+Successful record creation, update, and deletion, plus API-key creation, rotation, role changes, expiry changes, and revocations, are recorded transactionally in the audit table. Expiry changes are recorded as `api_key.expiry_changed` with the new timestamp or `none`. Webhook endpoint creation, update, secret rotation, and deactivation are also recorded, and webhook delivery replays are recorded as `webhook_delivery.replayed` with the delivery ID in details. Authentication attempts are also recorded as `authentication.attempt` events with an outcome, request ID, and bounded reason; successful events carry the key ID, while failures omit it. To keep failed-authentication floods from creating unbounded audit work, Atlas samples authentication events in memory at most once per identity per minute and tracks at most 10,000 identities; identities are never persisted. Audit events omit API keys, hashes, record names, emails, webhook URLs, and source addresses. Individual record reads are not recorded.
 
 ## Administrator recovery
 
@@ -172,11 +172,11 @@ Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 1
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.
 
-GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab`, pinned to its multi-architecture index digest. The Go 1.26.11 patch release includes the fix for GO-2026-6859 in `net/http`; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
+GitHub Actions are pinned to full upstream commit SHAs with release comments. The Go builder image is `golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe`, pinned to its multi-architecture index digest. The Go 1.26.12 patch release includes fixes for `net/http` advisories GO-2026-7049, GO-2026-7051, and GO-2026-7052; keep the CI `go-version` and builder image in step when applying future Go patch releases. The Distroless Debian 13 nonroot runtime uses its versioned upstream tag; its registry index digest was not available for independent verification during this change, so it remains a mutable reference. Review that pin and convert it to an upstream-verified digest when registry metadata is available. Distroless publishes this image for amd64, arm64, arm, s390x, ppc64le, and riscv64; CI currently builds on GitHub-hosted amd64 runners. See the upstream [Distroless image list](https://github.com/GoogleContainerTools/distroless#what-images-are-available).
 
 ### Run scans locally
 
-Use Go 1.26.11 or newer and Docker to match CI. Install the same pinned scanner versions, then run:
+Use Go 1.26.12 or newer and Docker to match CI. Install the same pinned scanner versions, then run:
 
 ```sh
 go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
