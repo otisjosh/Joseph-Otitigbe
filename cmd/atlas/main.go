@@ -250,6 +250,13 @@ func provisionKey(args []string) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		if err := runHealthcheck(os.Args[2:], os.Getenv, healthcheckClient()); err != nil {
+			newJSONLogger(os.Stderr).Error("healthcheck_failed")
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "provision-key" {
 		if err := provisionKey(os.Args[2:]); err != nil {
 			newJSONLogger(os.Stderr).Error("provision_key_failed")
