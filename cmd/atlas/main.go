@@ -19,12 +19,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/adminui"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/audit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/observability"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/postgres"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/ratelimit"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/records"
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 	"github.com/otisjosh/Joseph-Otitigbe/internal/webhooks"
 )
 
@@ -110,6 +112,7 @@ func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookSto
 	mux.Handle("/audit-logs", auditHandler)
 	mux.Handle("/webhooks", webhookHandler)
 	mux.Handle("/webhooks/", webhookHandler)
+	mux.Handle("/admin/", adminui.NewHandler(os.Getenv("ATLAS_ADMIN_DIR")))
 	var handler http.Handler
 	switch {
 	case limiter != nil && auditor != nil:
@@ -133,6 +136,10 @@ func runServer() error {
 		return err
 	}
 	addr, err := loadListenAddress(os.Getenv)
+	if err != nil {
+		return err
+	}
+	httpsConfig, err := security.LoadHTTPSConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -161,7 +168,8 @@ func runServer() error {
 	logger := newJSONLogger(os.Stderr)
 	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
 	webhookStore := postgres.NewWebhookStore(closer)
-	server := newServer(addr, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor))
+	handler := security.Headers(httpsConfig, security.RequireHTTPS(httpsConfig, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor)))
+	server := newServer(addr, handler)
 	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

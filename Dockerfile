@@ -13,10 +13,21 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags="-s -w" \
     -o /out/atlas ./cmd/atlas
 
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS web-build
+
+WORKDIR /web
+
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY web/ ./
+RUN npm run build
+
 FROM gcr.io/distroless/static-debian13:nonroot
 
 WORKDIR /
 COPY --from=build --chown=65532:65532 /out/atlas /atlas
+COPY --from=web-build --chown=65532:65532 /web/dist /web/dist
 
 USER 65532:65532
 EXPOSE 8080
