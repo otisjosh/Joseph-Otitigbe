@@ -17,3 +17,6 @@ tmp/
 web/node_modules/
 web/dist/
 web/coverage/
+web/test-results/
+web/playwright-report/
+web/blob-report/

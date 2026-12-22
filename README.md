@@ -212,6 +212,8 @@ npm run coverage
 
 CI also regenerates `web/src/api/schema.d.ts` from the OpenAPI document and fails if the checked-in generated types differ.
 
+Browser-level end-to-end tests use Playwright against the real Compose stack, the real admin SPA, and PostgreSQL. They cover administrator authentication and session behavior, records CRUD/search/pagination, API-key lifecycle, webhook endpoint inspection/replay, audit-log views, and dashboard security headers. See [web/e2e/README.md](web/e2e/README.md) for the disposable stack, fixture, and secret-handling instructions. The CI Docker job runs the same suite, verifies a real Atlas record survives a stack restart, and checks HTTP-to-HTTPS enforcement through the runtime configuration.
+
 ## Deployment troubleshooting
 
 - **Startup reports missing or invalid `DATABASE_URL`:** provide a valid PostgreSQL connection string through the runtime environment or secret manager. Atlas does not load `.env` files automatically.
@@ -228,7 +230,7 @@ API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expir
 
 ## Supply-chain security checks
 
-Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 16 integration tests, race checks, coverage, vet, OpenAPI lint, and Docker non-root verification. The Docker job also validates `docker compose config`, starts the Compose stack with a disposable password, waits for `/readyz`, verifies the migration ledger and liveness/readiness probes, and checks that PostgreSQL data survives a `docker compose down`/`up` cycle without deleting the named volume. CI also runs:
+Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 16 integration tests, race checks, coverage, vet, OpenAPI lint, and Docker non-root verification. The Docker job also validates `docker compose config`, starts the Compose stack with a disposable password, waits for `/readyz`, verifies the migration ledger and liveness/readiness probes, runs the Playwright browser workflow, checks that a real Atlas record survives a `docker compose down`/`up` cycle without deleting the named volume, and verifies HTTP-to-HTTPS enforcement with a runtime Compose configuration. CI also runs:
 
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.

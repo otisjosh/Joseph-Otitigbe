@@ -185,7 +185,7 @@ func TestGenerateSecretAndEventID(t *testing.T) {
 	}
 	otherSecret, err := GenerateSecret()
 	if err != nil || otherSecret == secret {
-		t.Fatalf("GenerateSecret() did not produce a fresh secret: %q, %v", otherSecret, err)
+		t.Fatal("GenerateSecret() did not produce a fresh secret")
 	}
 
 	eventID, err := NewEventID()

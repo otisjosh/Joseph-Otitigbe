@@ -104,7 +104,7 @@ func TestAPIKeyPersistenceRolesAndRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(encoded), token) || strings.Contains(string(encoded), "key_hash") {
-		t.Fatalf("key metadata leaked key material: %s", encoded)
+		t.Fatal("key metadata leaked key material")
 	}
 	var storedHash []byte
 	if err := pool.QueryRow(ctx, "SELECT key_hash FROM atlas_api_keys WHERE id = $1", metadata.ID).Scan(&storedHash); err != nil {
@@ -149,7 +149,6 @@ func TestKeyStoreDatabaseFailuresAreReturned(t *testing.T) {
 		t.Fatalf("LookupKey() error = %v, want ErrKeyStorageUnavailable", err)
 	}
 }
-
 
 // TestLastAdministratorCannotBeRevokedOrDowngraded verifies the guard and confirms
 // that both operations remain available while another active admin exists.
