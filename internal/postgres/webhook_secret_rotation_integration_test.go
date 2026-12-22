@@ -40,7 +40,7 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 		t.Fatalf("read secret after failed rotation: %v", err)
 	}
 	if storedSecret != "old-secret" {
-		t.Fatalf("stored secret after failed audit = %q, want old-secret", storedSecret)
+		t.Fatal("stored secret changed after failed audit")
 	}
 	deliveries, err := store.ListDeliveries(ctx, endpoint.ID, 10)
 	if err != nil || len(deliveries) != 1 || deliveries[0].Status != "pending" {
@@ -58,7 +58,7 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 		t.Fatalf("read stored secret: %v", err)
 	}
 	if storedSecret != "new-secret" {
-		t.Fatalf("stored secret = %q, want new-secret", storedSecret)
+		t.Fatal("stored secret was not replaced")
 	}
 
 	deliveries, err = store.ListDeliveries(ctx, endpoint.ID, 10)
@@ -84,7 +84,7 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 		t.Fatalf("ClaimDeliveries() after replay = %+v, error = %v, want one job", jobs, err)
 	}
 	if jobs[0].Secret != "new-secret" {
-		t.Fatalf("claimed secret = %q, want new-secret", jobs[0].Secret)
+		t.Fatal("claimed delivery did not use the replacement secret")
 	}
 
 	if _, err := recordStore.Create(ctx, "Grace Hopper", fmt.Sprintf("grace-%d@example.test", time.Now().UnixNano())); err != nil {

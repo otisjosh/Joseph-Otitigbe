@@ -23,6 +23,8 @@ npm run coverage
 npm run api:check
 ```
 
+Browser end-to-end tests run against a disposable Compose stack and are documented in [`web/e2e/README.md`](web/e2e/README.md). They are part of CI and must pass when dashboard or API behavior changes.
+
 The explicit Go package patterns keep the checks scoped to the Go modules rather than the npm dependency tree under `web/node_modules`.
 
 Pull requests should describe the behavior changed, note any API or configuration impact, and include relevant test results. Do not include credentials, customer data, or generated build output such as `web/dist` and `web/coverage`. The generated API types at `web/src/api/schema.d.ts` are checked in and verified by `npm run api:check`.

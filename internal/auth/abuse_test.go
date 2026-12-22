@@ -18,18 +18,24 @@ func TestProtectedEndpointAuthorizationMatrix(t *testing.T) {
 	store := newMemoryKeyStore()
 	manager := NewKeyManager(store)
 	reader, readerToken, err := manager.Create(context.Background(), "matrix-reader", RoleReader, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	writer, writerToken, err := manager.Create(context.Background(), "matrix-writer", RoleWriter, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, adminToken, err := manager.Create(context.Background(), "matrix-admin", RoleAdmin, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	endpoints := []struct {
 		method string
-		path string
+		path   string
 		reader bool
 		writer bool
-		admin bool
+		admin  bool
 	}{
 		{http.MethodGet, "/records/1", true, true, true},
 		{http.MethodPost, "/records", false, true, true},
@@ -44,8 +50,8 @@ func TestProtectedEndpointAuthorizationMatrix(t *testing.T) {
 		endpoint := endpoint
 		t.Run(endpoint.method+" "+endpoint.path, func(t *testing.T) {
 			for _, test := range []struct {
-				name string
-				token string
+				name    string
+				token   string
 				allowed bool
 			}{
 				{name: "reader", token: readerToken, allowed: endpoint.reader},
@@ -60,7 +66,9 @@ func TestProtectedEndpointAuthorizationMatrix(t *testing.T) {
 						w.WriteHeader(http.StatusNoContent)
 					})).ServeHTTP(recorder, request)
 					want := http.StatusForbidden
-					if test.allowed { want = http.StatusNoContent }
+					if test.allowed {
+						want = http.StatusNoContent
+					}
 					if recorder.Code != want {
 						t.Fatalf("status = %d, want %d: %s", recorder.Code, want, recorder.Body.String())
 					}
@@ -100,14 +108,18 @@ func TestSourceAndAPIKeyLimitsAreAppliedAtAuthenticationBoundary(t *testing.T) {
 	store := newMemoryKeyStore()
 	manager := NewKeyManager(store)
 	_, token, err := manager.Create(context.Background(), "limited-reader", RoleReader, nil)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	config := ratelimit.DefaultConfig()
 	config.RequestsPerIP = 1
 	config.RequestsPerAPIKey = 0
 	config.Window = time.Minute
 	sourceLimiter, err := ratelimit.New(config)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	handler := MiddlewareWithLimiter(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}), sourceLimiter)
@@ -132,7 +144,9 @@ func TestSourceAndAPIKeyLimitsAreAppliedAtAuthenticationBoundary(t *testing.T) {
 	config.RequestsPerIP = 0
 	config.RequestsPerAPIKey = 1
 	keyLimiter, err := ratelimit.New(config)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	keyHandler := MiddlewareWithLimiter(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}), keyLimiter)
@@ -161,8 +175,8 @@ func TestOversizedAPIKeyManagementBodiesAreRejectedWithoutReflection(t *testing.
 	roleBody := `{"role":"writer"}` + strings.Repeat(" ", (16<<10)+1)
 	for _, test := range []struct {
 		method string
-		path string
-		body string
+		path   string
+		body   string
 	}{
 		{http.MethodPost, "/api-keys", createBody},
 		{http.MethodPatch, "/api-keys/1/role", roleBody},
@@ -198,7 +212,7 @@ func TestConcurrentAPIKeyProvisioning(t *testing.T) {
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, request)
 			if response.Code != http.StatusCreated {
-				errors <- fmt.Sprintf("status=%d body=%s", response.Code, response.Body.String())
+				errors <- fmt.Sprintf("status=%d", response.Code)
 				return
 			}
 			var result struct {
@@ -221,7 +235,9 @@ func TestConcurrentAPIKeyProvisioning(t *testing.T) {
 	}
 	wg.Wait()
 	close(errors)
-	for err := range errors { t.Error(err) }
+	for err := range errors {
+		t.Error(err)
+	}
 	if len(ids) != count || len(tokens) != count {
 		t.Fatalf("provisioned IDs=%d unique tokens=%d, want %d each", len(ids), len(tokens), count)
 	}

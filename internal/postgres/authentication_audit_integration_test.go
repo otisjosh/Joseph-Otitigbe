@@ -112,7 +112,7 @@ func TestAuthenticationAuditRecordsBoundedOutcomesWithoutSecrets(t *testing.T) {
 	}
 	for _, forbidden := range []string{adminToken, "198.51.100.", "source:", "key:"} {
 		if strings.Contains(string(encoded), forbidden) {
-			t.Fatalf("audit events contain forbidden client or credential data %q: %s", forbidden, encoded)
+			t.Fatalf("audit events contain forbidden client or credential data")
 		}
 	}
 

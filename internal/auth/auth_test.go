@@ -393,7 +393,7 @@ func TestAdminHandlerProvisioningResponseNeverListsSecretsOrHashes(t *testing.T)
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, req)
 	if res.Code != http.StatusCreated || res.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("create response = %d headers=%v body=%s", res.Code, res.Header(), res.Body)
+		t.Fatalf("create response = %d headers=%v, want 201 with no-store", res.Code, res.Header())
 	}
 	var created struct {
 		APIKey string `json:"api_key"`
@@ -403,14 +403,14 @@ func TestAdminHandlerProvisioningResponseNeverListsSecretsOrHashes(t *testing.T)
 		t.Fatal(err)
 	}
 	if created.APIKey == "" || created.ID == 0 {
-		t.Fatalf("provisioning response omitted one-time key or metadata: %+v", created)
+		t.Fatal("provisioning response omitted one-time key or metadata")
 	}
 	listReq := httptest.NewRequest(http.MethodGet, "/api-keys", nil)
 	listReq = listReq.WithContext(context.WithValue(listReq.Context(), principalContextKey{}, Principal{KeyID: admin.ID, Role: RoleAdmin}))
 	listRes := httptest.NewRecorder()
 	handler.ServeHTTP(listRes, listReq)
 	if strings.Contains(listRes.Body.String(), created.APIKey) || strings.Contains(listRes.Body.String(), "key_hash") {
-		t.Fatalf("API key list exposed credential material: %s", listRes.Body.String())
+		t.Fatal("API key list exposed credential material")
 	}
 
 	patchReq := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api-keys/%d/role", created.ID), strings.NewReader(`{"role":"writer"}`))
@@ -480,7 +480,7 @@ func TestMiddlewareEnforcesExpiryBoundaryAndNullExpiry(t *testing.T) {
 			res := httptest.NewRecorder()
 			handler.ServeHTTP(res, req)
 			if res.Code != tc.want {
-				t.Fatalf("status=%d want=%d body=%s", res.Code, tc.want, res.Body)
+				t.Fatalf("status=%d want=%d", res.Code, tc.want)
 			}
 			if (tc.want == http.StatusNoContent) != (calls == 1) {
 				t.Fatalf("protected handler calls=%d", calls)
@@ -550,7 +550,7 @@ func TestKeyManagerRotationPreservesRoleExpiryAndReturnsOneTimeReplacement(t *te
 		t.Fatal(err)
 	}
 	if strings.Contains(string(encoded), oldToken) || strings.Contains(string(encoded), newToken) || strings.Contains(string(encoded), "key_hash") {
-		t.Fatalf("rotation metadata exposed secret/hash: %s", encoded)
+		t.Fatal("rotation metadata exposed secret/hash")
 	}
 }
 
@@ -567,7 +567,7 @@ func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, req)
 	if res.Code != http.StatusCreated || res.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("rotation response=%d headers=%v body=%s", res.Code, res.Header(), res.Body)
+		t.Fatalf("rotation response=%d headers=%v, want 201 with no-store", res.Code, res.Header())
 	}
 	var body struct {
 		APIKey    string     `json:"api_key"`
@@ -578,7 +578,7 @@ func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	if body.APIKey == "" || body.APIKey == oldToken || body.Role != RoleWriter || body.ExpiresAt != nil {
-		t.Fatalf("rotation response did not contain one-time replacement metadata: %+v", body)
+		t.Fatal("rotation response did not contain one-time replacement metadata")
 	}
 	listed, err := manager.List(context.Background(), KeyListFilter{})
 	if err != nil {
@@ -589,7 +589,7 @@ func TestRotationHTTPReturnsSecretOnceAndSafeMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(encoded), body.APIKey) || strings.Contains(string(encoded), "key_hash") {
-		t.Fatalf("key list exposed rotation secret/hash: %s", encoded)
+		t.Fatal("key list exposed rotation secret/hash")
 	}
 }
 

@@ -403,15 +403,15 @@ func TestAPIRouteContract(t *testing.T) {
 	rotatePath := fmt.Sprintf("/webhooks/%d/rotate-secret", webhookEndpoint.ID)
 	rotated := request(http.MethodPost, rotatePath, adminToken, "")
 	if rotated.Code != http.StatusOK || rotated.Header().Get("Cache-Control") != "no-store" || rotated.Header().Get("Pragma") != "no-cache" {
-		t.Fatalf("POST rotate-secret = %d Cache-Control=%q Pragma=%q body=%s, want 200 no-store/no-cache", rotated.Code, rotated.Header().Get("Cache-Control"), rotated.Header().Get("Pragma"), rotated.Body.String())
+		t.Fatalf("POST rotate-secret = %d Cache-Control=%q Pragma=%q, want 200 no-store/no-cache", rotated.Code, rotated.Header().Get("Cache-Control"), rotated.Header().Get("Pragma"))
 	}
 	var rotatedEndpoint webhooks.EndpointWithSecret
 	if err := json.Unmarshal(rotated.Body.Bytes(), &rotatedEndpoint); err != nil || rotatedEndpoint.ID != webhookEndpoint.ID || len(rotatedEndpoint.Secret) != 43 || rotatedEndpoint.Secret == webhookEndpoint.Secret {
-		t.Fatalf("rotate-secret response invalid: err=%v endpoint=%+v", err, rotatedEndpoint)
+		t.Fatalf("rotate-secret response invalid: err=%v id=%d secret_length=%d", err, rotatedEndpoint.ID, len(rotatedEndpoint.Secret))
 	}
 	rotatedGet := request(http.MethodGet, fmt.Sprintf("/webhooks/%d", webhookEndpoint.ID), adminToken, "")
 	if rotatedGet.Code != http.StatusOK || strings.Contains(rotatedGet.Body.String(), rotatedEndpoint.Secret) {
-		t.Fatalf("GET endpoint after rotation = %d body=%s, want 200 without the signing secret", rotatedGet.Code, rotatedGet.Body.String())
+		t.Fatalf("GET endpoint after rotation = %d, want 200 without the signing secret", rotatedGet.Code)
 	}
 	assertError(request(http.MethodPost, rotatePath, writerToken, ""), http.StatusForbidden, "permission_denied")
 	assertError(request(http.MethodPost, rotatePath, readerToken, ""), http.StatusForbidden, "permission_denied")

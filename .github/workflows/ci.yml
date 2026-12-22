@@ -55,11 +55,11 @@ jobs:
           cache: true
       # `./...` also walks the JavaScript dependency tree under web/node_modules.
       - name: Test
-        run: go test ./cmd/... ./internal/...
+        run: go test -count=1 ./cmd/... ./internal/...
       - name: Race test
-        run: go test -race ./cmd/... ./internal/...
+        run: go test -race -count=1 ./cmd/... ./internal/...
       - name: Test with coverage
-        run: go test -cover ./cmd/... ./internal/...
+        run: go test -cover -count=1 ./cmd/... ./internal/...
       - name: Vet
         run: go vet ./cmd/... ./internal/...
       - name: Install govulncheck
@@ -68,15 +68,26 @@ jobs:
         run: govulncheck ./cmd/... ./internal/...
 
   docker-build:
-    name: Docker build
+    name: Docker build and E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     env:
       POSTGRES_PASSWORD: compose-ci-not-a-secret
       ATLAS_IMAGE: atlas:ci
       ATLAS_PORT: "18080"
+      ATLAS_RATE_LIMIT_PER_KEY: "10000"
+      ATLAS_RATE_LIMIT_PER_IP: "10000"
+      COMPOSE_PROJECT_NAME: atlas-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Install browser test dependencies
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
       - name: Build container image
         run: docker build --pull --tag atlas:ci .
       - name: Verify non-root image user
@@ -103,6 +114,8 @@ jobs:
             echo "Compose accepted a missing POSTGRES_PASSWORD"
             exit 1
           fi
+      - name: Reset disposable Compose state
+        run: docker compose down --volumes --remove-orphans
       - name: Start Compose stack
         run: docker compose up --detach --no-build
       - name: Wait for Atlas readiness
@@ -121,9 +134,77 @@ jobs:
           curl --fail --silent --show-error http://127.0.0.1:18080/readyz
           curl --fail --silent --show-error http://127.0.0.1:18080/admin/ | grep -q '<div id="root">'
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 15)"' | grep -qx t
+      - name: Seed deterministic webhook replay fixture
+        run: |
+          docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < web/e2e/fixtures/replay-delivery.sql
+      - name: Provision disposable E2E administrator key
+        run: |
+          umask 077
+          docker compose exec -T atlas /atlas provision-key --name e2e-admin --role admin > "$RUNNER_TEMP/atlas-admin.json"
+          ADMIN_KEY="$(jq -r '.api_key' "$RUNNER_TEMP/atlas-admin.json")"
+          echo "::add-mask::$ADMIN_KEY"
+          printf '%s' "$ADMIN_KEY" > "$RUNNER_TEMP/atlas-admin-key"
+          : > "$RUNNER_TEMP/atlas-generated-secrets"
+          rm -f "$RUNNER_TEMP/atlas-admin.json"
+      - name: Run browser E2E tests
+        env:
+          ATLAS_E2E_BASE_URL: http://127.0.0.1:18080
+          ATLAS_E2E_ADMIN_KEY_FILE: ${{ runner.temp }}/atlas-admin-key
+          ATLAS_E2E_SECRET_FILE: ${{ runner.temp }}/atlas-generated-secrets
+          ATLAS_E2E_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        working-directory: web
+        run: npx playwright test
+      - name: Sanitize E2E JUnit output
+        if: always()
+        run: node web/e2e/sanitize-junit.mjs web/test-results/e2e-junit.xml "$RUNNER_TEMP/atlas-admin-key" "$RUNNER_TEMP/atlas-generated-secrets"
+      - name: Check E2E outputs for leaked credentials
+        id: secret-check
+        if: always()
+        run: |
+          SECRET_PATTERNS="$RUNNER_TEMP/atlas-e2e-secret-patterns"
+          : > "$SECRET_PATTERNS"
+          for secret_file in "$RUNNER_TEMP/atlas-admin-key" "$RUNNER_TEMP/atlas-generated-secrets"; do
+            if [ -s "$secret_file" ]; then
+              grep -v '^[[:space:]]*$' "$secret_file" >> "$SECRET_PATTERNS" || true
+            fi
+          done
+          if [ ! -s "$SECRET_PATTERNS" ]; then
+            echo "No E2E credentials were recorded for leak checking"
+            exit 1
+          fi
+          if docker compose logs --no-color atlas postgres 2>&1 | grep -Ff "$SECRET_PATTERNS" >/dev/null; then
+            echo "An E2E credential appeared in container logs"
+            exit 1
+          fi
+          for output_dir in web/test-results web/playwright-report web/blob-report; do
+            if [ -d "$output_dir" ] && grep -R -Ff "$SECRET_PATTERNS" "$output_dir" >/dev/null 2>&1; then
+              echo "An E2E credential appeared in $output_dir"
+              exit 1
+            fi
+          done
+      - name: Upload E2E JUnit results
+        if: always() && steps.secret-check.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-junit
+          path: web/test-results/e2e-junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Dump E2E diagnostics
+        if: failure() && steps.secret-check.outcome == 'success'
+        run: |
+          docker compose ps
+          docker compose logs --no-color atlas postgres
       - name: Verify PostgreSQL data survives restart
         run: |
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "CREATE TABLE IF NOT EXISTS compose_persistence_probe (id integer PRIMARY KEY); INSERT INTO compose_persistence_probe (id) VALUES (1) ON CONFLICT DO NOTHING;"'
+          PERSIST_EMAIL="e2e-persistence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}@example.test"
+          PERSIST_JSON="$(curl --fail --silent --show-error -X POST http://127.0.0.1:18080/records \
+            -H "Authorization: Bearer $(cat "$RUNNER_TEMP/atlas-admin-key")" \
+            -H "Content-Type: application/json" \
+            -d "{\"name\":\"e2e-persistence\",\"email\":\"$PERSIST_EMAIL\"}")"
+          PERSIST_ID="$(printf '%s' "$PERSIST_JSON" | jq -r '.id')"
+          test "$PERSIST_ID" != "null"
           docker compose down
           docker compose up --detach --no-build
           for attempt in $(seq 1 60); do
@@ -137,6 +218,29 @@ jobs:
             fi
           done
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT count(*) FROM compose_persistence_probe"' | grep -qx 1
+          curl --fail --silent --show-error -H "Authorization: Bearer $(cat "$RUNNER_TEMP/atlas-admin-key")" \
+            "http://127.0.0.1:18080/records/$PERSIST_ID" | jq -e --arg email "$PERSIST_EMAIL" '.email == $email' >/dev/null
+      - name: Verify HTTPS enforcement through Compose
+        run: |
+          docker compose down
+          ATLAS_REQUIRE_HTTPS=true ATLAS_PUBLIC_URL=https://atlas.example.test docker compose up --detach --no-build
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent --show-error http://127.0.0.1:18080/healthz >/dev/null; then
+              break
+            fi
+            sleep 2
+            if [ "$attempt" -eq 60 ]; then
+              docker compose logs --no-color atlas postgres
+              exit 1
+            fi
+          done
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/records)" = "308"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/admin/)" = "308"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' -X POST http://127.0.0.1:18080/records)" = "400"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/healthz)" = "200"
       - name: Stop Compose stack
         if: always()
         run: docker compose down --volumes --remove-orphans
+      - name: Remove disposable credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/atlas-admin-key" "$RUNNER_TEMP/atlas-admin.json"
