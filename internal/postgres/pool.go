@@ -9,6 +9,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Open parses the connection string, creates the pool, and verifies
+// connectivity. It does not execute migrations.
 func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, errors.New("DATABASE_URL is required")
@@ -24,10 +26,6 @@ func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
-	}
-	if err := RunMigrations(ctx, pool); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("run database migrations: %w", err)
 	}
 	return pool, nil
 }

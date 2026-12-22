@@ -29,6 +29,9 @@ func integrationPool(t *testing.T) (*pgxpool.Pool, *Store) {
 		t.Fatalf("Open() error = %v", err)
 	}
 	t.Cleanup(pool.Close)
+	if err := RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("RunMigrations() error = %v", err)
+	}
 	return pool, NewStore(pool)
 }
 

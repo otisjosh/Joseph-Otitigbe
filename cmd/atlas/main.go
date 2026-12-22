@@ -80,6 +80,18 @@ func loadListenAddress(getenv func(string) string) (string, error) {
 	return addr, nil
 }
 
+func loadMigrationTimeout(getenv func(string) string) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv("ATLAS_MIGRATION_TIMEOUT"))
+	if raw == "" {
+		return 10 * time.Minute, nil
+	}
+	timeout, err := time.ParseDuration(raw)
+	if err != nil || timeout < time.Second || timeout > time.Hour {
+		return 0, errors.New("ATLAS_MIGRATION_TIMEOUT must be a duration between 1s and 1h")
+	}
+	return timeout, nil
+}
+
 func openDatabase(ctx context.Context) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
 	databaseURL, err := loadDatabaseURL(os.Getenv)
 	if err != nil {
@@ -93,7 +105,58 @@ func openDatabaseURL(ctx context.Context, databaseURL string) (*postgres.KeyStor
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := postgres.VerifySchema(ctx, pool); err != nil {
+		pool.Close()
+		return nil, nil, nil, fmt.Errorf("verify database schema: %w", err)
+	}
 	return postgres.NewKeyStore(pool), postgres.NewStore(pool), pool, nil
+}
+
+func migrateDatabase(args []string) error {
+	flags := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("migrate does not accept positional arguments")
+	}
+
+	databaseURL, err := loadDatabaseURL(os.Getenv)
+	if err != nil {
+		return err
+	}
+	timeout, err := loadMigrationTimeout(os.Getenv)
+	if err != nil {
+		return err
+	}
+	options, err := postgres.LoadMigrationOptions(os.Getenv)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	pool, err := postgres.Open(ctx, databaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	result, err := postgres.Migrate(ctx, pool, options)
+	if err != nil {
+		return err
+	}
+	if err := postgres.VerifySchema(ctx, pool); err != nil {
+		return fmt.Errorf("verify migrated schema: %w", err)
+	}
+	newJSONLogger(os.Stderr).Info("migration_completed",
+		slog.Int64("from_version", result.FromVersion),
+		slog.Int64("to_version", result.ToVersion),
+		slog.Any("applied_versions", result.AppliedVersions),
+		slog.Int64("duration_ms", result.Duration.Milliseconds()),
+	)
+	return nil
 }
 
 func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookStore *postgres.WebhookStore, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor) http.Handler {
@@ -225,6 +288,10 @@ func serveHTTP(ctx context.Context, server *http.Server, listener net.Listener, 
 	}
 }
 func provisionKey(args []string) error {
+	return provisionKeyWithOutput(args, os.Stdout)
+}
+
+func provisionKeyWithOutput(args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("provision-key", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	name := flags.String("name", "", "human-readable API key name")
@@ -238,6 +305,9 @@ func provisionKey(args []string) error {
 	if *name == "" || *role == "" {
 		return errors.New("provision-key requires --name and --role")
 	}
+	if output == nil {
+		output = io.Discard
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	keyStore, _, closer, err := openDatabase(ctx)
@@ -250,8 +320,8 @@ func provisionKey(args []string) error {
 	if err != nil {
 		return err
 	}
-	// The raw key is intentionally emitted once to stdout for secure operator capture.
-	return json.NewEncoder(os.Stdout).Encode(struct {
+	// The raw key is intentionally emitted once for secure operator capture.
+	return json.NewEncoder(output).Encode(struct {
 		auth.KeyMetadata
 		APIKey string `json:"api_key"`
 	}{KeyMetadata: metadata, APIKey: apiKey})
@@ -265,9 +335,26 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := migrateDatabase(os.Args[2:]); err != nil {
+			logger := newJSONLogger(os.Stderr)
+			if postgres.IsSchemaCompatibilityError(err) {
+				logger.Error("migration_schema_incompatible", slog.String("reason", err.Error()))
+			} else {
+				logger.Error("migration_failed")
+			}
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "provision-key" {
 		if err := provisionKey(os.Args[2:]); err != nil {
-			newJSONLogger(os.Stderr).Error("provision_key_failed")
+			logger := newJSONLogger(os.Stderr)
+			if postgres.IsSchemaCompatibilityError(err) {
+				logger.Error("provision_key_schema_incompatible", slog.String("reason", err.Error()))
+			} else {
+				logger.Error("provision_key_failed")
+			}
 			os.Exit(1)
 		}
 		return
@@ -275,9 +362,12 @@ func main() {
 	if err := runServer(); err != nil {
 		logger := newJSONLogger(os.Stderr)
 		var configErr ratelimit.ConfigError
-		if errors.As(err, &configErr) {
+		switch {
+		case errors.As(err, &configErr):
 			logger.Error("server_configuration_invalid", slog.String("reason", configErr.Error()))
-		} else {
+		case postgres.IsSchemaCompatibilityError(err):
+			logger.Error("server_schema_incompatible", slog.String("reason", err.Error()))
+		default:
 			logger.Error("server_failed")
 		}
 		os.Exit(1)

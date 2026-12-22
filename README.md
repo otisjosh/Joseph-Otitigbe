@@ -8,7 +8,7 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 - Node.js 22.12 or newer with npm 10.9.2 or newer to build the admin dashboard.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - Docker Engine with the Compose v2 plugin for the complete local stack.
-- A PostgreSQL database role authorized to create Atlas tables, indexes, and migration metadata.
+- A PostgreSQL database role authorized to run the explicit migration command. The runtime role must be able to use the migrated tables and read the migration ledger.
 
 ## PostgreSQL and environment setup
 
@@ -39,11 +39,37 @@ Use `sslmode=disable` only for trusted local PostgreSQL. Require TLS for deploye
 
 ## Database migrations
 
-Atlas applies its pending forward migrations transactionally during startup. A PostgreSQL advisory transaction lock serializes concurrent startup migration attempts, and applied versions are recorded in `atlas_schema_migrations`. The `provision-key` command uses the same startup path. The database role must be allowed to create the migration table, application tables, indexes, and constraints. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files. Migration 8 adds nullable `expires_at` metadata. Migration 9 adds nullable `request_id` and `outcome` metadata for authentication events and extends `resource_type` with `authentication`; existing rows get `NULL` for the new columns and remain valid. Migration 12 adds a non-null `updated_at` column to records, backfilled from `created_at`. Migration 15 adds `atlas_idempotency_keys`, its scope uniqueness constraint, and its expiry index. It never runs down migrations or automatically drops or rewrites existing tables. There is no separate migration command.
+Atlas separates schema migration from application startup. Run the explicit migration command before starting the API:
 
-Before upgrading a deployment, take and verify a database backup. Test the new image against a staging database or a restored copy first. Allow a single instance to complete startup migrations before routing traffic if the deployment process needs a controlled rollout. Keep a restorable backup available; schema downgrade is not automated. The supplied migration 8 down SQL drops `expires_at` and therefore discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses, so retries that relied on retained keys can execute again. Rolling back to application code that ignores expiry could make previously expired keys valid again. Do not run the down migrations as routine rollback; coordinate a reviewed database restore or explicit policy decision before downgrading.
+```sh
+go run ./cmd/atlas migrate
+```
+
+`atlas migrate` applies pending forward migrations in one transaction, records them in `atlas_schema_migrations`, verifies the resulting schema, logs the from/to version and duration, and exits non-zero on failure. A PostgreSQL advisory transaction lock serializes concurrent migration processes. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files and never runs down migrations or automatically drops or rewrites existing tables.
+
+The application and `provision-key` only verify schema compatibility; they do not execute migrations. This binary supports schema version **15 exactly**. Startup fails clearly if the database is older, newer, missing a migration, or contains an unknown migration version. The compatibility range is defined in `internal/postgres/migrate.go`; a future expand-contract release may widen it only with compatibility tests.
+
+Migration limits are independently configurable:
+
+```dotenv
+ATLAS_MIGRATION_TIMEOUT=10m
+ATLAS_MIGRATION_LOCK_TIMEOUT=30s
+ATLAS_MIGRATION_STATEMENT_TIMEOUT=10m
+```
+
+`ATLAS_MIGRATION_TIMEOUT` bounds the whole command. `ATLAS_MIGRATION_LOCK_TIMEOUT` bounds waiting for the advisory lock and other database locks. `ATLAS_MIGRATION_STATEMENT_TIMEOUT` bounds individual SQL statements. All values must be valid Go durations.
+
+For a fresh database, create the database and role, set `DATABASE_URL`, run `atlas migrate`, then start Atlas and provision the first administrator key. For an existing database, take and verify a backup, test the new image and migration against staging or a restored copy, run `atlas migrate`, then start the new application version. Keep a restorable backup available; schema downgrade is not automated. The migration 8 down SQL drops `expires_at` and discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses. Do not run down migrations as routine rollback; coordinate a reviewed restore or explicit policy decision before downgrading.
+
+If startup reports a newer schema, the binary is older than the database. Do not try to force it to start: deploy the matching newer application image or restore a compatible database. If startup reports an older or incomplete schema, run `atlas migrate` with the matching image and verify the migration ledger before retrying.
 
 ## Run Atlas locally
+
+Apply migrations before starting the API or provisioning a key:
+
+```sh
+go run ./cmd/atlas migrate
+```
 
 Provision the first administrator key from an authorized operator shell:
 
@@ -85,7 +111,7 @@ When `ATLAS_REQUIRE_HTTPS=true`, set `ATLAS_PUBLIC_URL` to the public HTTPS orig
 
 ## Run the complete stack with Docker Compose
 
-The repository includes `compose.yaml` for Atlas and PostgreSQL. It creates a persistent PostgreSQL volume, waits for PostgreSQL health before starting Atlas, runs Atlas as UID/GID `65532` with a read-only root filesystem and dropped capabilities, and health-checks Atlas through `/readyz`.
+The repository includes `compose.yaml` for Atlas and PostgreSQL. It creates a persistent PostgreSQL volume, runs a one-shot `migrate` service after PostgreSQL is healthy, starts Atlas only after migration succeeds, runs Atlas as UID/GID `65532` with a read-only root filesystem and dropped capabilities, and health-checks Atlas through `/readyz`.
 
 ```sh
 cp .env.example .env
@@ -124,7 +150,13 @@ docker run --rm --name atlas -p 8080:8080 \
   --env DATABASE_URL --env ATLAS_ADDR=0.0.0.0:8080 atlas:local
 ```
 
-Do not put the database URL in the Dockerfile, image build arguments, shell history, or committed files. When PostgreSQL runs in Docker Compose, use its service name as the database host. From Docker Desktop, use the supported host gateway name when PostgreSQL runs on the host; container `localhost` refers to the Atlas container itself. Atlas starts after PostgreSQL is reachable and applies pending migrations on startup. If you change `ATLAS_ADDR`, also set `ATLAS_HEALTHCHECK_URL` to the matching local probe URL.
+Do not put the database URL in the Dockerfile, image build arguments, shell history, or committed files. When PostgreSQL runs in Docker Compose, use its service name as the database host. From Docker Desktop, use the supported host gateway name when PostgreSQL runs on the host; container `localhost` refers to the Atlas container itself. Run the migration command once before starting the API container:
+
+```sh
+docker run --rm --env DATABASE_URL --entrypoint /atlas atlas:local migrate
+```
+
+If you change `ATLAS_ADDR`, also set `ATLAS_HEALTHCHECK_URL` to the matching local probe URL.
 
 To provision a key using the same image, run it as a one-shot command and capture stdout directly in an approved secret manager:
 
@@ -149,7 +181,7 @@ Test restoration into a separately provisioned empty database, never over the li
 pg_restore --dbname="$RESTORE_DATABASE_URL" --no-owner --no-acl atlas.backup
 ```
 
-Do not add `--clean` or `--create` when performing a verification restore. After restoring, verify the migration table and data, then start Atlas against that restored target and check `/readyz`. Restore testing does not replace a documented recovery plan, encryption, retention, and restore drills.
+Do not add `--clean` or `--create` when performing a verification restore. After restoring, verify the migration table and data, run `atlas migrate` against the restored target to apply any pending migrations, then start Atlas and check `/readyz`. If the restored schema is newer than the running binary, startup will fail safely; deploy the matching application image instead of forcing it. Restore testing does not replace a documented recovery plan, encryption, retention, and restore drills.
 
 ## API contract and operations
 
@@ -217,7 +249,7 @@ Browser-level end-to-end tests use Playwright against the real Compose stack, th
 ## Deployment troubleshooting
 
 - **Startup reports missing or invalid `DATABASE_URL`:** provide a valid PostgreSQL connection string through the runtime environment or secret manager. Atlas does not load `.env` files automatically.
-- **Startup cannot connect or migrate:** check PostgreSQL 16 is reachable from the container network, the hostname is correct, TLS settings match the server, and the database role can create the migration objects. Application logs use safe event names and do not print the connection URL or driver diagnostics.
+- **Startup cannot connect or schema verification fails:** check PostgreSQL 16 is reachable from the container network, the hostname is correct, TLS settings match the server, and the migration ledger is at the supported version. Run `atlas migrate` with the matching image if the schema is older or incomplete; deploy the matching newer image if the schema is newer. Application logs use safe event names and do not print the connection URL or driver diagnostics.
 - **Container cannot connect to PostgreSQL on the host:** use the host gateway supported by your container runtime; `localhost` inside Atlas points to Atlas itself.
 - **`/healthz` returns 200 while `/readyz` returns 503:** the process is alive but PostgreSQL ping failed. Inspect database/network availability and credentials through your approved secret-management workflow.
 - **Port bind fails:** ensure `ATLAS_ADDR` is a valid `host:port` address and the port is available. It defaults to `:8080`.
@@ -230,7 +262,7 @@ API keys may be provisioned with an optional UTC expiry. Omitted or `NULL` expir
 
 ## Supply-chain security checks
 
-Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 16 integration tests, race checks, coverage, vet, OpenAPI lint, and Docker non-root verification. The Docker job also validates `docker compose config`, starts the Compose stack with a disposable password, waits for `/readyz`, verifies the migration ledger and liveness/readiness probes, runs the Playwright browser workflow, checks that a real Atlas record survives a `docker compose down`/`up` cycle without deleting the named volume, and verifies HTTP-to-HTTPS enforcement with a runtime Compose configuration. CI also runs:
+Pull requests and pushes to `main` or `feature/**` run the existing PostgreSQL 16 integration tests, race checks, coverage, vet, OpenAPI lint, and Docker non-root verification. The Docker job also validates `docker compose config`, starts the Compose stack with a disposable password, verifies the one-shot migration log and ledger, waits for `/readyz`, verifies liveness/readiness probes, runs the Playwright browser workflow, checks that a real Atlas record survives a `docker compose down`/`up` cycle without deleting the named volume, and verifies HTTP-to-HTTPS enforcement with a runtime Compose configuration. CI also runs:
 
 - **govulncheck v1.1.4** against the Go packages. It reports vulnerabilities in dependencies that affect reachable code; a finding fails the job. Findings are reviewed and fixed or explicitly risk-assessed before merge; no vulnerability suppression file is used.
 - **Trivy v0.76.2** against the built image, scanning OS packages and application libraries. HIGH and CRITICAL findings fail CI, including findings without an available fix. Findings are reviewed, the base/dependency is updated where possible, and any accepted risk must be documented through normal review. This scan is not proof that Atlas is vulnerability-free.
