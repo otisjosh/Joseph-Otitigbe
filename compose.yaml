@@ -35,6 +35,8 @@ services:
     command: ["provision"]
     environment:
       ATLAS_BOOTSTRAP_DATABASE_URL: "postgres://${POSTGRES_USER:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      ATLAS_DATABASE_SSL_MODE: "${ATLAS_DATABASE_SSL_MODE:-disable}"
+      ATLAS_DATABASE_CA_CERT: "${ATLAS_DATABASE_CA_CERT:-}"
       PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}"
       ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
       ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
@@ -72,6 +74,8 @@ services:
     command: ["migrate"]
     environment:
       ATLAS_MIGRATION_DATABASE_URL: "postgres://${ATLAS_MIGRATION_ROLE:-atlas_migrator}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      ATLAS_DATABASE_SSL_MODE: "${ATLAS_DATABASE_SSL_MODE:-disable}"
+      ATLAS_DATABASE_CA_CERT: "${ATLAS_DATABASE_CA_CERT:-}"
       PGPASSWORD: "${ATLAS_MIGRATION_PASSWORD:?Set ATLAS_MIGRATION_PASSWORD in .env or the environment}"
       ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
       ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
@@ -108,6 +112,8 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: "postgres://${ATLAS_RUNTIME_ROLE:-atlas_runtime}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      ATLAS_DATABASE_SSL_MODE: "${ATLAS_DATABASE_SSL_MODE:-disable}"
+      ATLAS_DATABASE_CA_CERT: "${ATLAS_DATABASE_CA_CERT:-}"
       PGPASSWORD: "${ATLAS_RUNTIME_PASSWORD:?Set ATLAS_RUNTIME_PASSWORD in .env or the environment}"
       ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
       ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"

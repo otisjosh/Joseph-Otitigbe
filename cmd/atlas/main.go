@@ -78,6 +78,10 @@ func loadDatabaseURLSetting(getenv func(string) string, key string) (string, err
 	return databaseURL, nil
 }
 
+func loadDatabaseTLS(getenv func(string) string) (postgres.DatabaseTLSConfig, error) {
+	return postgres.LoadDatabaseTLSConfig(getenv)
+}
+
 func loadRoleSetting(getenv func(string) string, key, fallback string) (string, error) {
 	role := strings.TrimSpace(getenv(key))
 	if role == "" {
@@ -142,11 +146,15 @@ func openDatabase(ctx context.Context) (*postgres.KeyStore, *postgres.Store, *pg
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return openRuntimeDatabase(ctx, databaseURL)
+	tlsConfig, err := loadDatabaseTLS(os.Getenv)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return openRuntimeDatabase(ctx, databaseURL, tlsConfig)
 }
 
-func openRuntimeDatabase(ctx context.Context, databaseURL string) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
-	keyStore, store, pool, err := openDatabaseURL(ctx, databaseURL)
+func openRuntimeDatabase(ctx context.Context, databaseURL string, tlsConfig postgres.DatabaseTLSConfig) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
+	keyStore, store, pool, err := openDatabaseURLWithTLS(ctx, databaseURL, tlsConfig)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -187,7 +195,11 @@ func openRuntimeDatabase(ctx context.Context, databaseURL string) (*postgres.Key
 }
 
 func openDatabaseURL(ctx context.Context, databaseURL string) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
-	pool, err := postgres.Open(ctx, databaseURL)
+	return openDatabaseURLWithTLS(ctx, databaseURL, postgres.DatabaseTLSConfig{Mode: postgres.DatabaseSSLModeDisable})
+}
+
+func openDatabaseURLWithTLS(ctx context.Context, databaseURL string, tlsConfig postgres.DatabaseTLSConfig) (*postgres.KeyStore, *postgres.Store, *pgxpool.Pool, error) {
+	pool, err := postgres.OpenWithTLS(ctx, databaseURL, tlsConfig)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -209,6 +221,10 @@ func migrateDatabase(args []string) error {
 	}
 
 	databaseURL, err := loadMigrationDatabaseURL(os.Getenv)
+	if err != nil {
+		return err
+	}
+	tlsConfig, err := loadDatabaseTLS(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -242,7 +258,7 @@ func migrateDatabase(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	pool, err := postgres.Open(ctx, databaseURL)
+	pool, err := postgres.OpenWithTLS(ctx, databaseURL, tlsConfig)
 	if err != nil {
 		return err
 	}
@@ -286,6 +302,10 @@ func dbCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	tlsConfig, err := loadDatabaseTLS(os.Getenv)
+	if err != nil {
+		return err
+	}
 	runtimeRole, err := loadRoleSetting(os.Getenv, "ATLAS_RUNTIME_ROLE", "atlas_runtime")
 	if err != nil {
 		return err
@@ -307,7 +327,7 @@ func dbCheck(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	pool, err := postgres.Open(ctx, databaseURL)
+	pool, err := postgres.OpenWithTLS(ctx, databaseURL, tlsConfig)
 	if err != nil {
 		return err
 	}
@@ -339,6 +359,10 @@ func provisionDatabase(args []string) error {
 	if err != nil {
 		return err
 	}
+	tlsConfig, err := loadDatabaseTLS(os.Getenv)
+	if err != nil {
+		return err
+	}
 	mode, err := loadProvisionMode(os.Getenv)
 	if err != nil {
 		return err
@@ -364,7 +388,7 @@ func provisionDatabase(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	pool, err := postgres.Open(ctx, databaseURL)
+	pool, err := postgres.OpenWithTLS(ctx, databaseURL, tlsConfig)
 	if err != nil {
 		return err
 	}
@@ -423,6 +447,10 @@ func runServer() error {
 	if err != nil {
 		return err
 	}
+	tlsConfig, err := loadDatabaseTLS(os.Getenv)
+	if err != nil {
+		return err
+	}
 	addr, err := loadListenAddress(os.Getenv)
 	if err != nil {
 		return err
@@ -441,7 +469,7 @@ func runServer() error {
 	}
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 20*time.Second)
-	keyStore, recordStore, closer, err := openRuntimeDatabase(startupCtx, databaseURL)
+	keyStore, recordStore, closer, err := openRuntimeDatabase(startupCtx, databaseURL, tlsConfig)
 	cancelStartup()
 	if err != nil {
 		return err
@@ -565,6 +593,8 @@ func main() {
 			logger := newJSONLogger(os.Stderr)
 			if postgres.IsSchemaCompatibilityError(err) {
 				logger.Error("migration_schema_incompatible", slog.String("reason", err.Error()))
+			} else if postgres.IsTLSConfigError(err) {
+				logger.Error("migration_configuration_invalid", slog.String("reason", err.Error()))
 			} else if postgres.IsPrivilegeError(err) {
 				logger.Error("migration_privileges_invalid")
 			} else {
@@ -579,6 +609,8 @@ func main() {
 			logger := newJSONLogger(os.Stderr)
 			if postgres.IsSchemaCompatibilityError(err) {
 				logger.Error("provision_key_schema_incompatible", slog.String("reason", err.Error()))
+			} else if postgres.IsTLSConfigError(err) {
+				logger.Error("provision_key_configuration_invalid", slog.String("reason", err.Error()))
 			} else if postgres.IsPrivilegeError(err) {
 				logger.Error("provision_key_runtime_privileges_invalid")
 			} else {
@@ -593,6 +625,8 @@ func main() {
 			logger := newJSONLogger(os.Stderr)
 			if postgres.IsSchemaCompatibilityError(err) {
 				logger.Error("database_schema_incompatible", slog.String("reason", err.Error()))
+			} else if postgres.IsTLSConfigError(err) {
+				logger.Error("database_configuration_invalid", slog.String("reason", err.Error()))
 			} else if postgres.IsPrivilegeError(err) {
 				logger.Error("database_acl_check_failed")
 			} else {
@@ -605,7 +639,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "provision" {
 		if err := provisionDatabase(os.Args[2:]); err != nil {
 			logger := newJSONLogger(os.Stderr)
-			if postgres.IsPrivilegeError(err) {
+			if postgres.IsTLSConfigError(err) {
+				logger.Error("provision_configuration_invalid", slog.String("reason", err.Error()))
+			} else if postgres.IsPrivilegeError(err) {
 				logger.Error("provision_privileges_invalid")
 			} else {
 				logger.Error("provision_failed")
@@ -620,6 +656,8 @@ func main() {
 		switch {
 		case errors.As(err, &configErr):
 			logger.Error("server_configuration_invalid", slog.String("reason", configErr.Error()))
+		case postgres.IsTLSConfigError(err):
+			logger.Error("server_configuration_invalid", slog.String("reason", err.Error()))
 		case postgres.IsSchemaCompatibilityError(err):
 			logger.Error("server_schema_incompatible", slog.String("reason", err.Error()))
 		case postgres.IsPrivilegeError(err):

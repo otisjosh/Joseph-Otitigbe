@@ -53,6 +53,18 @@ func TestLoadMigrationDatabaseURLDoesNotFallBack(t *testing.T) {
 	}
 }
 
+func TestLoadDatabaseTLSDefaultsToVerifyFullAndRequiresCA(t *testing.T) {
+	values := map[string]string{}
+	getenv := func(key string) string { return values[key] }
+	if _, err := loadDatabaseTLS(getenv); err == nil || !strings.Contains(err.Error(), "ATLAS_DATABASE_CA_CERT") {
+		t.Fatalf("default TLS configuration error = %v, want missing CA error", err)
+	}
+	values["ATLAS_DATABASE_SSL_MODE"] = postgres.DatabaseSSLModeDisable
+	if config, err := loadDatabaseTLS(getenv); err != nil || config.Mode != postgres.DatabaseSSLModeDisable {
+		t.Fatalf("disable TLS configuration = %+v, error = %v", config, err)
+	}
+}
+
 func TestLoadListenAddressDefaultsAndValidates(t *testing.T) {
 	values := map[string]string{}
 	getenv := func(key string) string { return values[key] }
