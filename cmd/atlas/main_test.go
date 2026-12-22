@@ -65,6 +65,52 @@ func TestLoadDatabaseTLSDefaultsToVerifyFullAndRequiresCA(t *testing.T) {
 	}
 }
 
+func TestLoadDatabasePoolDefaultsAndValidates(t *testing.T) {
+	values := map[string]string{}
+	getenv := func(key string) string { return values[key] }
+	config, err := loadDatabasePool(getenv)
+	if err != nil {
+		t.Fatalf("default pool configuration error = %v", err)
+	}
+	if config != postgres.DefaultDatabasePoolConfig() {
+		t.Fatalf("default pool configuration = %+v, want %+v", config, postgres.DefaultDatabasePoolConfig())
+	}
+
+	values["ATLAS_DB_POOL_MAX_CONNS"] = "0"
+	if _, err := loadDatabasePool(getenv); err == nil || !postgres.IsPoolConfigError(err) {
+		t.Fatalf("invalid pool configuration error = %v, want pool configuration error", err)
+	}
+}
+
+func TestDatabaseCommandsUseSharedPoolPolicy(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://runtime@localhost:5432/atlas?sslmode=disable")
+	t.Setenv("ATLAS_MIGRATION_DATABASE_URL", "postgres://migrator@localhost:5432/atlas?sslmode=disable")
+	t.Setenv("ATLAS_BOOTSTRAP_DATABASE_URL", "postgres://bootstrap@localhost:5432/atlas?sslmode=disable")
+	t.Setenv("ATLAS_DATABASE_SSL_MODE", postgres.DatabaseSSLModeDisable)
+	t.Setenv("ATLAS_DB_POOL_MAX_CONNS", "0")
+
+	commands := []struct {
+		name string
+		run  func() error
+	}{
+		{name: "migrate", run: func() error { return migrateDatabase(nil) }},
+		{name: "db-check", run: func() error { return dbCheck(nil) }},
+		{name: "provision", run: func() error { return provisionDatabase(nil) }},
+		{name: "provision-key", run: func() error {
+			return provisionKeyWithOutput([]string{"--name", "test", "--role", "admin"}, io.Discard)
+		}},
+		{name: "server", run: runServer},
+	}
+	for _, command := range commands {
+		t.Run(command.name, func(t *testing.T) {
+			err := command.run()
+			if err == nil || !postgres.IsPoolConfigError(err) {
+				t.Fatalf("%s error = %v, want shared pool configuration error", command.name, err)
+			}
+		})
+	}
+}
+
 func TestLoadListenAddressDefaultsAndValidates(t *testing.T) {
 	values := map[string]string{}
 	getenv := func(key string) string { return values[key] }

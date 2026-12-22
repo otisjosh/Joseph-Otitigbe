@@ -48,6 +48,12 @@ Important variables:
 | `ATLAS_PROVISION_MODE` | No | `upgrade` | `upgrade` is idempotent and supports restarts. `fresh` refuses to run when application tables already exist. |
 | `ATLAS_DATABASE_SSL_MODE` | No | `disable` in Compose | PostgreSQL TLS policy. Local Compose explicitly uses `disable`; production must use `verify-full`. When the application setting is unset outside Compose, it defaults to `verify-full`. |
 | `ATLAS_DATABASE_CA_CERT` | With `verify-full` | none | PEM contents of the trusted PostgreSQL CA certificate. Supply through the deployment secret manager or encrypted environment configuration; do not provide a file path. |
+| `ATLAS_DB_POOL_MAX_CONNS` | No | `5` | Maximum PostgreSQL connections held by one Atlas process. This is a per-process limit, not a database-wide limit. |
+| `ATLAS_DB_POOL_MIN_CONNS` | No | `0` | Minimum connections maintained by each process. Keep at `0` unless measurements justify idle connections. |
+| `ATLAS_DB_POOL_MAX_CONN_LIFETIME` | No | `30m` | Maximum age of a pooled connection before it is replaced. |
+| `ATLAS_DB_POOL_MAX_CONN_IDLE_TIME` | No | `5m` | Maximum time an idle connection may remain in the pool. It must not exceed the maximum lifetime. |
+| `ATLAS_DB_POOL_HEALTH_CHECK_PERIOD` | No | `30s` | Interval for pool health and minimum-connection checks. |
+| `ATLAS_DB_CONNECT_TIMEOUT` | No | `5s` | Bound for connection establishment and pool liveness pings. |
 | `COMPOSE_PROJECT_NAME` | No | `atlas` | Compose project and volume prefix. |
 | `ATLAS_BIND_ADDRESS` | No | `127.0.0.1` | Host address for the Atlas port. Keep localhost unless a firewall or trusted reverse proxy fronts the service. |
 | `ATLAS_PORT` | No | `8080` | Published host port for Atlas. |
@@ -93,6 +99,46 @@ For DigitalOcean Managed PostgreSQL:
 `ATLAS_DATABASE_CA_CERT` is PEM content, not a path. Never commit the certificate, a populated environment file, or a database URL. Missing, unreadable, malformed, or non-CA PEM data fails before a connection is attempted. The same TLS configuration is used by runtime and migration connections, and by `atlas provision`, `atlas db-check`, and `atlas provision-key`.
 
 Local Compose sets `ATLAS_DATABASE_SSL_MODE=disable` explicitly because PostgreSQL is reachable only on the private Compose network and is not published to the host. Do not copy that setting to a shared or production deployment. This repository has not been tested against an actual DigitalOcean Managed PostgreSQL instance; validate the CA value, hostname, VPC connectivity, and App Platform secret wiring against the real cluster before production rollout.
+
+## PostgreSQL connection pool
+
+Atlas applies the same explicit pool policy to the runtime server, `atlas migrate`, `atlas provision`, `atlas db-check`, and `atlas provision-key`. The environment values override `pool_*` parameters in a connection URL, so a URL cannot silently raise the limit or remove the lifecycle bounds. The policy is applied after the TLS policy; pool tuning does not disable `verify-full`.
+
+The initial deployment target is one Atlas application instance. One instance keeps the MVP connection budget and deployment overlap predictable; scaling is a separate capacity decision. Size against the managed database connection limit, not CPU count:
+
+```text
+maximum application connections = ATLAS_DB_POOL_MAX_CONNS × number of Atlas instances
+```
+
+With the default `ATLAS_DB_POOL_MAX_CONNS=5` and one instance, the runtime budget is 5. Reserve capacity outside that budget for:
+
+- the one-shot migration process, which may overlap a rolling deployment;
+- the one-shot provisioning process;
+- `db-check` and operator access;
+- monitoring, backup, and other database clients;
+- headroom for reconnects and operational work.
+
+With the defaults, one runtime instance plus migration, provisioning, and `db-check` processes at 5 connections each can reach 20 concurrent connections before administration, monitoring, and headroom. Treat 25 connections as a practical planning floor if those workloads can overlap. This is a budget example, not a performance claim: verify the actual limit for the selected DigitalOcean plan and keep the runtime, migration, provisioning, and administrative budgets inside it. If the plan has fewer connections, lower `ATLAS_DB_POOL_MAX_CONNS` and keep the one-shot processes sequential.
+
+The defaults are deliberately conservative: `MIN_CONNS=0` avoids reserving idle connections, the maximum is bounded, connection lifetime and idle time are finite, health checks are periodic, and connection establishment has a five-second timeout. Increasing the pool size is not assumed to improve performance. Measure before changing it.
+
+When App Platform instance counts increase, recalculate the budget before scaling. For example, three instances with a per-instance maximum of 5 consume up to 15 runtime connections before migration, provisioning, administration, and monitoring. Reduce the per-instance maximum or select a plan with enough total connections. The pool policy remains bounded because each process applies the same settings; it does not create an application-level retry loop.
+
+Use `ATLAS_DB_POOL_MIN_CONNS` only when there is a demonstrated need to keep connections warm. A nonzero minimum reserves database capacity even when the process is idle and reduces the capacity available to migration and administration. `ATLAS_DB_POOL_MAX_CONN_LIFETIME` must be greater than or equal to `ATLAS_DB_POOL_MAX_CONN_IDLE_TIME`, and `ATLAS_DB_POOL_HEALTH_CHECK_PERIOD` must not exceed the idle time. These durations must be positive and within the documented bounds. Invalid values stop the command before a database connection is opened.
+
+Validation bounds are: maximum connections `1`–`50`; minimum connections `0`–maximum; maximum lifetime `1m`–`24h`; maximum idle time `1m`–`12h`; health-check period `1s`–`5m` and no longer than the idle time; connection timeout `1s`–`30s`. A URL `pool_*` parameter is overwritten by these settings, so it cannot bypass the budget.
+
+The complete budget is:
+
+```text
+database connection limit >= (ATLAS_DB_POOL_MAX_CONNS × Atlas instances)
+                            + migration reserve
+                            + provisioning reserve
+                            + db-check/admin/monitoring reserve
+                            + headroom
+```
+
+This repository has not been benchmarked against a production DigitalOcean deployment. The defaults are a safe initial budget, not a claim of production performance.
 
 ## Start the complete application
 

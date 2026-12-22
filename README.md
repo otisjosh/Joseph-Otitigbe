@@ -56,6 +56,23 @@ Production PostgreSQL connections require TLS with certificate-chain and hostnam
 
 `ATLAS_DATABASE_SSL_MODE=disable` is an explicit local-development exception for PostgreSQL reachable only on the private Compose network. Do not use it for deployed databases. `sslmode=disable` in a URL does not override the TLS mode selected by `ATLAS_DATABASE_SSL_MODE`; Atlas applies the environment policy to every connection. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#postgresql-tls) for DigitalOcean Managed PostgreSQL configuration and the difference between `verify-full` and encryption-only modes. URL-encode reserved characters in connection credentials.
 
+PostgreSQL pool behavior is explicit for every database command:
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `ATLAS_DB_POOL_MAX_CONNS` | `5` | Maximum connections held by one Atlas process. |
+| `ATLAS_DB_POOL_MIN_CONNS` | `0` | Minimum maintained connections. Keep at `0` unless measurements justify idle capacity. |
+| `ATLAS_DB_POOL_MAX_CONN_LIFETIME` | `30m` | Maximum age of a pooled connection before it is replaced. |
+| `ATLAS_DB_POOL_MAX_CONN_IDLE_TIME` | `5m` | Maximum time an idle connection may remain in the pool. |
+| `ATLAS_DB_POOL_HEALTH_CHECK_PERIOD` | `30s` | Interval for pool health and minimum-connection checks. |
+| `ATLAS_DB_CONNECT_TIMEOUT` | `5s` | Bound for establishing a connection and for pool liveness pings. |
+
+The same values are applied to runtime, migration, provisioning, `db-check`, and `provision-key` connections. Environment values override any `pool_*` parameters embedded in a connection URL. A URL cannot silently raise the pool limit or disable the configured lifecycle bounds. The initial deployment target is one Atlas application instance; the budget is:
+
+`maximum application connections = ATLAS_DB_POOL_MAX_CONNS × number of Atlas instances`
+
+With the default of 5 and one instance, the runtime budget is 5. Reserve additional capacity for the one-shot migration and provisioning processes, `db-check`, administration, monitoring, and headroom. Do not size the pool from CPU count. When App Platform instances increase, recalculate the budget or reduce the per-instance limit; the defaults are not a performance claim and have not been validated against a production DigitalOcean deployment. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#postgresql-connection-pool) for the full sizing guidance.
+
 ## Database migrations
 
 Atlas separates schema migration from application startup. Run the explicit migration command before starting the API, using the migration URL rather than the runtime URL:
@@ -171,6 +188,9 @@ The runtime image contains the statically compiled Atlas binary on a minimal Dis
 docker run --rm --name atlas -p 8080:8080 \
   --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --env DATABASE_URL --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
+  --env ATLAS_DB_POOL_MAX_CONNS --env ATLAS_DB_POOL_MIN_CONNS \
+  --env ATLAS_DB_POOL_MAX_CONN_LIFETIME --env ATLAS_DB_POOL_MAX_CONN_IDLE_TIME \
+  --env ATLAS_DB_POOL_HEALTH_CHECK_PERIOD --env ATLAS_DB_CONNECT_TIMEOUT \
   --env ATLAS_ADDR=0.0.0.0:8080 atlas:local
 ```
 
@@ -181,10 +201,16 @@ docker run --rm --env ATLAS_BOOTSTRAP_DATABASE_URL --env ATLAS_MIGRATION_DATABAS
   --env ATLAS_BOOTSTRAP_ROLE --env ATLAS_MIGRATION_ROLE --env ATLAS_RUNTIME_ROLE \
   --env ATLAS_DATABASE_NAME --env ATLAS_MIGRATION_PASSWORD --env ATLAS_RUNTIME_PASSWORD \
   --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
+  --env ATLAS_DB_POOL_MAX_CONNS --env ATLAS_DB_POOL_MIN_CONNS \
+  --env ATLAS_DB_POOL_MAX_CONN_LIFETIME --env ATLAS_DB_POOL_MAX_CONN_IDLE_TIME \
+  --env ATLAS_DB_POOL_HEALTH_CHECK_PERIOD --env ATLAS_DB_CONNECT_TIMEOUT \
   --entrypoint /atlas atlas:local provision
 docker run --rm --env ATLAS_MIGRATION_DATABASE_URL --env ATLAS_MIGRATION_ROLE \
   --env ATLAS_RUNTIME_ROLE --env ATLAS_DATABASE_NAME \
   --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
+  --env ATLAS_DB_POOL_MAX_CONNS --env ATLAS_DB_POOL_MIN_CONNS \
+  --env ATLAS_DB_POOL_MAX_CONN_LIFETIME --env ATLAS_DB_POOL_MAX_CONN_IDLE_TIME \
+  --env ATLAS_DB_POOL_HEALTH_CHECK_PERIOD --env ATLAS_DB_CONNECT_TIMEOUT \
   --entrypoint /atlas atlas:local migrate
 ```
 
@@ -193,8 +219,11 @@ If you change `ATLAS_ADDR`, also set `ATLAS_HEALTHCHECK_URL` to the matching loc
 To provision a key using the same image, run it as a one-shot command and capture stdout directly in an approved secret manager:
 
 ```sh
-docker run --rm --env DATABASE_URL --entrypoint /atlas atlas:local \
-  provision-key --name initial-admin --role admin
+docker run --rm --env DATABASE_URL --env ATLAS_DATABASE_SSL_MODE --env ATLAS_DATABASE_CA_CERT \
+  --env ATLAS_DB_POOL_MAX_CONNS --env ATLAS_DB_POOL_MIN_CONNS \
+  --env ATLAS_DB_POOL_MAX_CONN_LIFETIME --env ATLAS_DB_POOL_MAX_CONN_IDLE_TIME \
+  --env ATLAS_DB_POOL_HEALTH_CHECK_PERIOD --env ATLAS_DB_CONNECT_TIMEOUT \
+  --entrypoint /atlas atlas:local provision-key --name initial-admin --role admin
 ```
 
 Send SIGTERM for a graceful stop. Atlas drains active HTTP requests for up to 10 seconds before the database pool closes; configure the orchestrator's termination grace period to allow that interval.
