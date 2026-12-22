@@ -2,6 +2,7 @@ package records
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,19 +13,42 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 )
 
 const (
 	maxRequestBody = 1 << 20
 	MaxBulkRecords = 100
+
+	IdempotencyHeader         = "Idempotency-Key"
+	MaxIdempotencyKeyLength   = 255
+	IdempotencyRetention      = 24 * time.Hour
+	OperationRecordCreate     = "record.create"
+	OperationRecordBulkCreate = "record.bulk_create"
 )
 
 var (
-	ErrInvalidRecord = errors.New("name and a valid email are required")
-	ErrDuplicate     = errors.New("a record with this email already exists")
-	ErrNotFound      = errors.New("record not found")
-	ErrUnavailable   = errors.New("record storage unavailable")
+	ErrInvalidRecord         = errors.New("name and a valid email are required")
+	ErrDuplicate             = errors.New("a record with this email already exists")
+	ErrNotFound              = errors.New("record not found")
+	ErrUnavailable           = errors.New("record storage unavailable")
+	ErrIdempotencyConflict   = errors.New("idempotency key was already used with a different request payload")
+	ErrIdempotencyInProgress = errors.New("an idempotent request with this key is still in progress")
+	ErrInvalidIdempotencyKey = errors.New("idempotency key must contain 1 to 255 visible ASCII characters")
 )
+
+type IdempotencyKey struct {
+	ActorKeyID int64
+	Operation  string
+	Key        string
+}
+
+type IdempotentResult struct {
+	Status   int
+	Body     []byte
+	Replayed bool
+}
 
 type Record struct {
 	ID        int64     `json:"id"`
@@ -47,6 +71,8 @@ type UpdateInput struct {
 type Repository interface {
 	Create(ctx context.Context, name, email string) (Record, error)
 	BulkCreate(ctx context.Context, inputs []RecordInput) ([]Record, error)
+	CreateWithIdempotency(ctx context.Context, name, email string, key IdempotencyKey) (IdempotentResult, error)
+	BulkCreateWithIdempotency(ctx context.Context, inputs []RecordInput, key IdempotencyKey) (IdempotentResult, error)
 	Get(ctx context.Context, id int64) (Record, error)
 	List(ctx context.Context, options ListOptions) (ListResult, error)
 	Update(ctx context.Context, id int64, input UpdateInput) (Record, error)
@@ -54,15 +80,50 @@ type Repository interface {
 }
 
 type Store struct {
-	mu      sync.RWMutex
-	nextID  int64
-	records map[int64]Record
-	emails  map[string]int64
-	now     func() time.Time
+	mu          sync.RWMutex
+	nextID      int64
+	records     map[int64]Record
+	emails      map[string]int64
+	idempotency map[string]idempotencyEntry
+	now         func() time.Time
+}
+
+type idempotencyEntry struct {
+	fingerprint [32]byte
+	status      int
+	body        []byte
+	expiresAt   time.Time
 }
 
 func NewStore() *Store {
-	return &Store{nextID: 1, records: make(map[int64]Record), emails: make(map[string]int64), now: time.Now}
+	return &Store{
+		nextID:      1,
+		records:     make(map[int64]Record),
+		emails:      make(map[string]int64),
+		idempotency: make(map[string]idempotencyEntry),
+		now:         time.Now,
+	}
+}
+
+func ValidateIdempotencyKey(key string) error {
+	if key == "" || len(key) > MaxIdempotencyKeyLength {
+		return ErrInvalidIdempotencyKey
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x21 || key[i] > 0x7e {
+			return ErrInvalidIdempotencyKey
+		}
+	}
+	return nil
+}
+
+func IdempotencyFingerprint(operation string, inputs []RecordInput) [32]byte {
+	payload := struct {
+		Operation string        `json:"operation"`
+		Records   []RecordInput `json:"records"`
+	}{Operation: operation, Records: inputs}
+	encoded, _ := json.Marshal(payload)
+	return sha256.Sum256(encoded)
 }
 
 func normalizeEmail(email string) string {
@@ -137,26 +198,12 @@ func (s *Store) Create(ctx context.Context, name, email string) (Record, error) 
 }
 
 func (s *Store) BulkCreate(ctx context.Context, inputs []RecordInput) ([]Record, error) {
-	if len(inputs) == 0 || len(inputs) > MaxBulkRecords {
-		return nil, ErrInvalidRecord
+	normalized, seen, err := validateBulkInputs(inputs)
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
-	}
-
-	normalized := make([]RecordInput, len(inputs))
-	seen := make(map[string]struct{}, len(inputs))
-	for i, input := range inputs {
-		name, email, err := ValidateRecord(input.Name, input.Email)
-		if err != nil {
-			return nil, err
-		}
-		key := normalizeEmail(email)
-		if _, exists := seen[key]; exists {
-			return nil, ErrDuplicate
-		}
-		seen[key] = struct{}{}
-		normalized[i] = RecordInput{Name: name, Email: email}
 	}
 
 	s.mu.Lock()
@@ -164,6 +211,86 @@ func (s *Store) BulkCreate(ctx context.Context, inputs []RecordInput) ([]Record,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	return s.bulkCreateLocked(normalized, seen)
+}
+
+func (s *Store) CreateWithIdempotency(ctx context.Context, name, email string, key IdempotencyKey) (IdempotentResult, error) {
+	return s.createWithIdempotency(ctx, []RecordInput{{Name: name, Email: email}}, key, true)
+}
+
+func (s *Store) BulkCreateWithIdempotency(ctx context.Context, inputs []RecordInput, key IdempotencyKey) (IdempotentResult, error) {
+	return s.createWithIdempotency(ctx, inputs, key, false)
+}
+
+func (s *Store) createWithIdempotency(ctx context.Context, inputs []RecordInput, key IdempotencyKey, single bool) (IdempotentResult, error) {
+	if err := ValidateIdempotencyKey(key.Key); err != nil {
+		return IdempotentResult{}, err
+	}
+	normalized, seen, err := validateBulkInputs(inputs)
+	if err != nil {
+		return IdempotentResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return IdempotentResult{}, err
+	}
+	fingerprint := IdempotencyFingerprint(key.Operation, normalized)
+	mapKey := idempotencyMapKey(key)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return IdempotentResult{}, err
+	}
+	now := s.now().UTC()
+	if entry, ok := s.idempotency[mapKey]; ok {
+		if now.Before(entry.expiresAt) {
+			if entry.fingerprint != fingerprint {
+				return IdempotentResult{}, ErrIdempotencyConflict
+			}
+			return IdempotentResult{Status: entry.status, Body: entry.body, Replayed: true}, nil
+		}
+		delete(s.idempotency, mapKey)
+	}
+
+	created, err := s.bulkCreateLocked(normalized, seen)
+	if err != nil {
+		return IdempotentResult{}, err
+	}
+	body, err := EncodeIdempotentResponse(created, single)
+	if err != nil {
+		return IdempotentResult{}, err
+	}
+	s.idempotency[mapKey] = idempotencyEntry{
+		fingerprint: fingerprint,
+		status:      http.StatusCreated,
+		body:        body,
+		expiresAt:   now.Add(IdempotencyRetention),
+	}
+	return IdempotentResult{Status: http.StatusCreated, Body: body}, nil
+}
+
+func validateBulkInputs(inputs []RecordInput) ([]RecordInput, map[string]struct{}, error) {
+	if len(inputs) == 0 || len(inputs) > MaxBulkRecords {
+		return nil, nil, ErrInvalidRecord
+	}
+	normalized := make([]RecordInput, len(inputs))
+	seen := make(map[string]struct{}, len(inputs))
+	for i, input := range inputs {
+		name, email, err := ValidateRecord(input.Name, input.Email)
+		if err != nil {
+			return nil, nil, err
+		}
+		key := normalizeEmail(email)
+		if _, exists := seen[key]; exists {
+			return nil, nil, ErrDuplicate
+		}
+		seen[key] = struct{}{}
+		normalized[i] = RecordInput{Name: name, Email: email}
+	}
+	return normalized, seen, nil
+}
+
+func (s *Store) bulkCreateLocked(normalized []RecordInput, seen map[string]struct{}) ([]Record, error) {
 	for key := range seen {
 		if _, exists := s.emails[key]; exists {
 			return nil, ErrDuplicate
@@ -179,6 +306,22 @@ func (s *Store) BulkCreate(ctx context.Context, inputs []RecordInput) ([]Record,
 		created = append(created, record)
 	}
 	return created, nil
+}
+
+func idempotencyMapKey(key IdempotencyKey) string {
+	return fmt.Sprintf("%d\x00%s\x00%s", key.ActorKeyID, key.Operation, key.Key)
+}
+
+func EncodeIdempotentResponse(created []Record, single bool) ([]byte, error) {
+	if single {
+		if len(created) != 1 {
+			return nil, ErrInvalidRecord
+		}
+		return json.Marshal(created[0])
+	}
+	return json.Marshal(struct {
+		Records []Record `json:"records"`
+	}{Records: created})
 }
 
 func (s *Store) Get(ctx context.Context, id int64) (Record, error) {
@@ -310,6 +453,20 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func (h *Handler) createRecord(w http.ResponseWriter, r *http.Request) {
+	idempotencyKey, err := requestIdempotencyKey(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key", err.Error())
+		return
+	}
+	var scope IdempotencyKey
+	if idempotencyKey != "" {
+		var ok bool
+		scope, ok = h.idempotencyScope(w, r, idempotencyKey, OperationRecordCreate)
+		if !ok {
+			return
+		}
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -337,6 +494,11 @@ func (h *Handler) createRecord(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_record", err.Error())
 		return
 	}
+	if idempotencyKey != "" {
+		result, err := h.repository.CreateWithIdempotency(r.Context(), name, email, scope)
+		writeIdempotentResult(w, result, err)
+		return
+	}
 	record, err := h.repository.Create(r.Context(), name, email)
 	switch {
 	case errors.Is(err, ErrDuplicate):
@@ -351,6 +513,20 @@ func (h *Handler) createRecord(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) bulkCreateRecords(w http.ResponseWriter, r *http.Request) {
+	idempotencyKey, err := requestIdempotencyKey(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key", err.Error())
+		return
+	}
+	var scope IdempotencyKey
+	if idempotencyKey != "" {
+		var ok bool
+		scope, ok = h.idempotencyScope(w, r, idempotencyKey, OperationRecordBulkCreate)
+		if !ok {
+			return
+		}
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -383,6 +559,11 @@ func (h *Handler) bulkCreateRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		input.Records[i] = RecordInput{Name: name, Email: email}
 	}
+	if idempotencyKey != "" {
+		result, err := h.repository.BulkCreateWithIdempotency(r.Context(), input.Records, scope)
+		writeIdempotentResult(w, result, err)
+		return
+	}
 	created, err := h.repository.BulkCreate(r.Context(), input.Records)
 	switch {
 	case errors.Is(err, ErrDuplicate):
@@ -397,6 +578,55 @@ func (h *Handler) bulkCreateRecords(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, struct {
 			Records []Record `json:"records"`
 		}{Records: created})
+	}
+}
+
+func requestIdempotencyKey(r *http.Request) (string, error) {
+	values := r.Header.Values(IdempotencyHeader)
+	if len(values) == 0 {
+		return "", nil
+	}
+	if len(values) != 1 {
+		return "", ErrInvalidIdempotencyKey
+	}
+	if err := ValidateIdempotencyKey(values[0]); err != nil {
+		return "", err
+	}
+	return values[0], nil
+}
+
+func (h *Handler) idempotencyScope(w http.ResponseWriter, r *http.Request, key, operation string) (IdempotencyKey, bool) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication_required", "an API key is required")
+		return IdempotencyKey{}, false
+	}
+	return IdempotencyKey{ActorKeyID: principal.KeyID, Operation: operation, Key: key}, true
+}
+
+func writeIdempotentResult(w http.ResponseWriter, result IdempotentResult, err error) {
+	switch {
+	case errors.Is(err, ErrIdempotencyConflict):
+		writeError(w, http.StatusConflict, "idempotency_key_reused", ErrIdempotencyConflict.Error())
+	case errors.Is(err, ErrIdempotencyInProgress):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusConflict, "idempotency_in_progress", ErrIdempotencyInProgress.Error())
+	case errors.Is(err, ErrDuplicate):
+		writeError(w, http.StatusConflict, "duplicate_record", err.Error())
+	case errors.Is(err, ErrInvalidRecord):
+		writeError(w, http.StatusBadRequest, "invalid_record", err.Error())
+	case errors.Is(err, ErrInvalidIdempotencyKey):
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key", err.Error())
+	case errors.Is(err, ErrUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "record storage is temporarily unavailable")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to create records")
+	case result.Status < http.StatusOK || result.Status >= http.StatusMultipleChoices || len(result.Body) == 0:
+		writeError(w, http.StatusInternalServerError, "internal_error", "unable to create records")
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(result.Status)
+		_, _ = w.Write(result.Body)
 	}
 }
 

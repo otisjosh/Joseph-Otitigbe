@@ -144,7 +144,15 @@ paths:
     post:
       operationId: createRecord
       summary: Create a record
-      description: Requires the records:write permission.
+      description: |
+        Requires the records:write permission. Send an Idempotency-Key header to
+        make retries safe. A key is scoped to the authenticated API key and this
+        endpoint, retained for 24 hours after a successful creation, and bound to
+        the normalized request payload. Reusing a key with a different payload
+        returns 409 idempotency_key_reused. A concurrent request with the same key
+        returns 409 idempotency_in_progress and Retry-After.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -171,7 +179,7 @@ paths:
                 created_at: '2026-01-01T12:00:00Z'
                 updated_at: '2026-01-01T12:00:00Z'
         '400':
-          description: Invalid JSON or invalid record fields (invalid_json or invalid_record).
+          description: Invalid JSON, invalid record fields, or an invalid Idempotency-Key (invalid_json, invalid_record, or invalid_idempotency_key).
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -180,18 +188,35 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '409':
-          description: The normalized email is already in use.
+          description: The normalized email is already in use, the idempotency key was reused with a different payload, or another request with the same key is still processing.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/RequestID'
+            Retry-After:
+              description: Present when the code is idempotency_in_progress. Retry after this many seconds.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                error:
-                  code: duplicate_record
-                  message: a record with this email already exists
+              examples:
+                duplicate_record:
+                  value:
+                    error:
+                      code: duplicate_record
+                      message: a record with this email already exists
+                idempotency_key_reused:
+                  value:
+                    error:
+                      code: idempotency_key_reused
+                      message: idempotency key was already used with a different request payload
+                idempotency_in_progress:
+                  value:
+                    error:
+                      code: idempotency_in_progress
+                      message: an idempotent request with this key is still in progress
         '413':
           $ref: '#/components/responses/RequestTooLarge'
         '500':
@@ -207,7 +232,14 @@ paths:
         inserted in one transaction. If any record is invalid, duplicates
         another record in the batch, or duplicates an existing email, nothing is
         created. Each created record emits its own record.created audit event
-        and webhook event.
+        and webhook event. Send an Idempotency-Key header to make retries safe.
+        A key is scoped to the authenticated API key and this endpoint, retained
+        for 24 hours after a successful creation, and bound to the normalized
+        ordered batch payload. Reusing a key with a different payload returns
+        409 idempotency_key_reused. A concurrent request with the same key
+        returns 409 idempotency_in_progress and Retry-After.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -243,7 +275,7 @@ paths:
                     created_at: '2026-01-01T12:00:00Z'
                     updated_at: '2026-01-01T12:00:00Z'
         '400':
-          description: Invalid JSON, an empty or oversized batch, or invalid record fields (invalid_json or invalid_record).
+          description: Invalid JSON, an empty or oversized batch, invalid record fields, or an invalid Idempotency-Key (invalid_json, invalid_record, or invalid_idempotency_key).
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -252,18 +284,35 @@ paths:
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '409':
-          description: A normalized email duplicates another record in the batch or an existing record.
+          description: A normalized email duplicates another record in the batch or an existing record, the idempotency key was reused with a different payload, or another request with the same key is still processing.
           headers:
             X-Request-ID:
               $ref: '#/components/headers/RequestID'
+            Retry-After:
+              description: Present when the code is idempotency_in_progress. Retry after this many seconds.
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                error:
-                  code: duplicate_record
-                  message: a record with this email already exists
+              examples:
+                duplicate_record:
+                  value:
+                    error:
+                      code: duplicate_record
+                      message: a record with this email already exists
+                idempotency_key_reused:
+                  value:
+                    error:
+                      code: idempotency_key_reused
+                      message: idempotency key was already used with a different request payload
+                idempotency_in_progress:
+                  value:
+                    error:
+                      code: idempotency_in_progress
+                      message: an idempotent request with this key is still in progress
         '413':
           $ref: '#/components/responses/RequestTooLarge'
         '500':
@@ -1344,6 +1393,25 @@ components:
       schema:
         type: string
         pattern: '^[0-9a-f]{32}$'
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional client-generated retry key for POST /records and
+        POST /records/bulk. It is scoped to the authenticated API key and the
+        endpoint, is case-sensitive, and may contain 1 to 255 visible ASCII
+        characters. The key is retained for 24 hours after a successful
+        creation. Reusing it with a different normalized payload returns 409
+        idempotency_key_reused. While the original request is still processing,
+        a concurrent request returns 409 idempotency_in_progress with a
+        Retry-After header. Keys on other endpoints are ignored.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: '^[!-~]+$'
   responses:
     BadRequest:
       description: Request validation failed.

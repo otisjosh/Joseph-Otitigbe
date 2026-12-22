@@ -33,6 +33,7 @@ var migrations = []migration{
 	{version: 12, up: "migrations/000012_add_record_updated_at.up.sql"},
 	{version: 13, up: "migrations/000013_index_audit_events_for_filtering.up.sql"},
 	{version: 14, up: "migrations/000014_add_webhook_endpoint_updated_at.up.sql"},
+	{version: 15, up: "migrations/000015_create_idempotency_keys.up.sql"},
 }
 
 func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {

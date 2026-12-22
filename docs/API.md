@@ -71,6 +71,26 @@ curl -i -X POST "${ATLAS_BASE_URL}/records/bulk" \
 
 The response is `201 Created` with a `records` array in request order. The batch is all-or-nothing: an invalid field, an email repeated within the batch, or an email that already exists returns `400 invalid_record` or `409 duplicate_record` and creates nothing. Each record still gets its own `record.created` audit event and webhook event. A batch must contain 1–100 records, and the request body is limited to 1 MiB.
 
+### Idempotent record creation
+
+`POST /records` and `POST /records/bulk` accept an optional `Idempotency-Key` request header. Use a new key for each logical create operation and reuse the same key when retrying that operation:
+
+```sh
+curl -i -X POST "${ATLAS_BASE_URL}/records" \
+  -H "Authorization: Bearer ${ATLAS_API_KEY}" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 6f1f7d2e-3c1a-4b7f-9e2d-7a5c0d8b1e44" \
+  --data '{"name":"Ada Lovelace","email":"ada@example.com"}'
+```
+
+A key is scoped to the authenticated API key ID and the endpoint. The same key may be used independently on `POST /records`, on `POST /records/bulk`, and by a different API key. Keys are case-sensitive, must contain 1–255 visible ASCII characters, and exactly one header value is accepted. An invalid key returns `400 invalid_idempotency_key`.
+
+The payload fingerprint is SHA-256 over the operation and the normalized payload: names and emails are trimmed, email case is preserved, and bulk record order is preserved. Retrying with the same normalized payload returns the original `201` status and byte-for-byte response body. Retrying with a different normalized payload returns `409 idempotency_key_reused`. A successful entry is retained for 24 hours; after expiry the key can be reused as a new operation. Expired entries are ignored and replaced when the same key is used again. After expiry, a retry is treated as a new request; if the original record still exists, it returns `409 duplicate_record`.
+
+Only successful `201` creations create an entry. Validation errors, duplicate emails, and storage failures roll back without creating one, so a corrected retry may reuse the key. A payload conflict does not alter the existing successful entry. A replayed request does not create records, audit events, or webhook deliveries again. If the original response is lost, retry with the same key and payload to recover the stored response.
+
+While the original request is still processing, a concurrent request with the same key returns `409 idempotency_in_progress` and `Retry-After: 1`. Retry after that delay; the retry either returns the completed original response or, if the original failed, executes normally. The header is ignored on endpoints other than the two record-creation operations.
+
 Retrieve the record using `GET /records/{id}` (requires `records:read`). IDs must be positive base-10 integers without leading zeroes. Email validation requires a valid address with a multi-label domain; the service rejects display-name syntax and malformed domain labels.
 
 List and search records with `GET /records` (requires `records:read`). Results are ordered by creation time and ID. The default order is newest first, and `limit` defaults to 50 with a maximum of 200.
