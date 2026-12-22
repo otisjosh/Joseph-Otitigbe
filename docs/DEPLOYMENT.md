@@ -1,12 +1,13 @@
 # Atlas MVP deployment guide
 
-This guide runs Atlas and PostgreSQL as a three-service Docker Compose stack, including a one-shot migration service. It is intended for local development and a single-host controlled staging deployment, not for multi-region or high-availability production.
+This guide runs Atlas and PostgreSQL as a four-service Docker Compose stack, including one-shot provisioning and migration services. It is intended for local development and a single-host controlled staging deployment, not for multi-region or high-availability production.
 
 ## Architecture
 
 - `postgres` runs the pinned PostgreSQL 16 Alpine image with a named volume at `/var/lib/postgresql/data`.
-- `migrate` is a one-shot service built from the same image. It waits for the PostgreSQL health check, runs `atlas migrate`, and exits.
-- `atlas` is built from the repository `Dockerfile`, runs as UID/GID `65532`, and starts only after the `migrate` service exits successfully.
+- `provision` is a one-shot service that creates the bootstrap, migration, and runtime roles, removes broad database/schema grants, and performs the ownership transfer on an existing database. It never resets existing role passwords.
+- `migrate` is a one-shot service that connects with the migration role, runs `atlas migrate`, reconciles the explicit runtime ACL matrix, and exits.
+- `atlas` is built from the repository `Dockerfile`, runs as UID/GID `65532`, connects with the runtime role, and starts only after the `migrate` service exits successfully.
 - Atlas verifies the schema on startup and fails clearly if the database is older, newer, incomplete, or uninitialized. It does not execute migrations during application startup.
 - PostgreSQL is not published to the host. Atlas is the only exposed service, and its host binding defaults to `127.0.0.1`.
 - Atlas health checks call its own `/readyz` endpoint through the `atlas healthcheck` command. `/healthz` remains a lightweight liveness probe.
@@ -18,7 +19,7 @@ This guide runs Atlas and PostgreSQL as a three-service Docker Compose stack, in
 - Docker Engine with the Compose v2 plugin.
 - `curl` for probe verification.
 - `jq` for the examples that read JSON.
-- `openssl` to generate a database password.
+- `openssl` to generate three database passwords.
 
 ## Configure the stack
 
@@ -30,15 +31,21 @@ chmod 600 .env
 openssl rand -base64 32
 ```
 
-Put the generated value in `POSTGRES_PASSWORD` in `.env`. Do not commit `.env`; it is ignored by Git and excluded from the Docker build context. Compose treats `$` specially in `.env` values; the generated base64 value avoids it. If you choose another password, escape `$` as `$$` or use Compose's quoting rules.
+Generate three independent values and put them in `POSTGRES_PASSWORD`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD` in `.env`. Do not commit `.env`; it is ignored by Git and excluded from the Docker build context. Compose treats `$` specially in `.env` values; the generated base64 value avoids it. If you choose another password, escape `$` as `$$` or use Compose's quoting rules.
 
 Important variables:
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `POSTGRES_PASSWORD` | Yes | none | PostgreSQL password. Compose also passes it to Atlas as `PGPASSWORD`; it is not placed in `DATABASE_URL`. |
+| `POSTGRES_PASSWORD` | Yes | none | Bootstrap PostgreSQL password. It is used only by the one-shot provision service as `PGPASSWORD`; it is not passed to the runtime or migration service. |
 | `POSTGRES_DB` | No | `atlas` | Database created by PostgreSQL and used by Atlas. |
-| `POSTGRES_USER` | No | `atlas` | PostgreSQL role created by PostgreSQL and used by Atlas. |
+| `POSTGRES_USER` | No | `atlas` | Bootstrap PostgreSQL role. Existing volumes must keep their original user. |
+| `ATLAS_BOOTSTRAP_ROLE` | No | `POSTGRES_USER` value (`atlas`) | Bootstrap role used by `atlas provision`. |
+| `ATLAS_MIGRATION_ROLE` | No | `atlas_migrator` | Migration role used by `atlas migrate`. |
+| `ATLAS_RUNTIME_ROLE` | No | `atlas_runtime` | Runtime role used by the Atlas server and `provision-key`. |
+| `ATLAS_MIGRATION_PASSWORD` | Yes | none | Password used when creating the migration role. An existing role keeps its current password. |
+| `ATLAS_RUNTIME_PASSWORD` | Yes | none | Password used when creating the runtime role. An existing role keeps its current password. |
+| `ATLAS_PROVISION_MODE` | No | `upgrade` | `upgrade` is idempotent and supports restarts. `fresh` refuses to run when application tables already exist. |
 | `COMPOSE_PROJECT_NAME` | No | `atlas` | Compose project and volume prefix. |
 | `ATLAS_BIND_ADDRESS` | No | `127.0.0.1` | Host address for the Atlas port. Keep localhost unless a firewall or trusted reverse proxy fronts the service. |
 | `ATLAS_PORT` | No | `8080` | Published host port for Atlas. |
@@ -57,13 +64,15 @@ Important variables:
 | `ATLAS_RATE_LIMIT_WINDOW` | No | `1m` | Fixed-window duration. |
 | `ATLAS_RATE_LIMIT_MAX_CLIENTS` | No | `10000` | Bounded identity-table capacity. |
 
-Compose constructs this non-secret connection string:
+Compose constructs three non-secret connection strings and supplies each password separately as `PGPASSWORD`:
 
 ```text
-postgres://<POSTGRES_USER>@postgres:5432/<POSTGRES_DB>?sslmode=disable
+provision: postgres://<POSTGRES_USER>@postgres:5432/<POSTGRES_DB>?sslmode=disable
+migration: postgres://<ATLAS_MIGRATION_ROLE>@postgres:5432/<POSTGRES_DB>?sslmode=disable
+runtime:   postgres://<ATLAS_RUNTIME_ROLE>@postgres:5432/<POSTGRES_DB>?sslmode=disable
 ```
 
-`POSTGRES_PASSWORD` is supplied separately as `PGPASSWORD`. Atlas does not log the connection URL, password, request headers, or request bodies. Keep `POSTGRES_USER` and `POSTGRES_DB` to simple URL-safe identifiers; otherwise URL-encode them in the connection string. PostgreSQL runs only on the private Compose network, so `sslmode=disable` is appropriate for this single-host MVP topology. Do not expose PostgreSQL directly; use `docker compose exec` for operator access.
+The runtime and migration containers never receive the bootstrap password. `atlas migrate` never falls back to `DATABASE_URL`. Atlas does not log the connection URL, password, request headers, or request bodies. Keep role and database names to simple URL-safe identifiers; otherwise URL-encode them in the connection string. PostgreSQL runs only on the private Compose network, so `sslmode=disable` is appropriate for this single-host MVP topology. Do not expose PostgreSQL directly; use `docker compose exec` for operator access. See [DATABASE_ROLES.md](DATABASE_ROLES.md) for the role model and the exact ownership-transfer procedure.
 
 ## Start the complete application
 
@@ -73,13 +82,13 @@ docker compose ps
 docker compose logs -f atlas
 ```
 
-Expected state: `postgres` is `healthy`, `migrate` runs once and exits `0`, then `atlas` starts and becomes `healthy`. Atlas will not start before PostgreSQL passes its health check and the migration service completes successfully. Inspect migration output with:
+Expected state: `postgres` is `healthy`, `provision` runs once and exits `0`, `migrate` runs once and exits `0`, then `atlas` starts and becomes `healthy`. Atlas will not start before PostgreSQL passes its health check and both one-shot services complete successfully. Inspect provisioning and migration output with:
 
 ```sh
-docker compose logs --no-color migrate
+docker compose logs --no-color provision migrate
 ```
 
-The log line `migration_completed` includes `from_version`, `to_version`, `applied_versions`, and `duration_ms`; it does not include credentials.
+The log line `provision_completed` reports `mode`; `migration_completed` includes `from_version`, `to_version`, `applied_versions`, and `duration_ms`. Neither line includes credentials.
 
 Verify the public probes:
 
@@ -167,20 +176,28 @@ The same key can be used with `POST /records/bulk`. Both creation endpoints acce
 
 ## Fresh installation and upgrades
 
-For a fresh database, `docker compose up -d --build` creates the database, runs the one-shot migration service, and starts Atlas only after migration succeeds. Verify the `migration_completed` log and the probes before provisioning the first administrator key.
+For a fresh database, `docker compose up -d --build` creates the database, runs the one-shot provision and migration services, and starts Atlas only after migration succeeds. Verify the `provision_completed` and `migration_completed` logs and the probes before provisioning the first administrator key.
 
 For an existing database upgrade:
 
 1. Take and verify a backup.
-2. Test the new image and migration against staging or a restored copy.
+2. Test the new image, provisioning, and migration against staging or a restored copy.
 3. Stop Atlas without removing PostgreSQL.
-4. Run the migration service explicitly:
+4. Run provisioning in upgrade mode:
+
+```sh
+ATLAS_PROVISION_MODE=upgrade docker compose run --rm provision
+```
+
+5. Run the migration service explicitly:
 
 ```sh
 docker compose run --rm migrate
 ```
 
-5. Start Atlas and verify `/readyz` and a known record.
+6. Start Atlas and verify `/readyz` and a known record. Run `docker compose exec -T atlas /atlas db-check` to verify effective runtime privileges.
+
+The provision service is idempotent in upgrade mode and preserves existing role passwords. It transfers application table and sequence ownership to the migration role; the database and `public` schema remain owned by the bootstrap role.
 
 Atlas is forward-only. If the database schema is newer than the application binary, startup fails safely instead of running with an unknown schema. Roll back the application image only when it supports the current schema; otherwise restore a compatible database. A database restore must be followed by `atlas migrate` and a probe check before routing traffic.
 
@@ -199,7 +216,7 @@ Restart the stack without deleting data:
 docker compose restart
 ```
 
-The `migrate` service is one-shot; restarting it reruns the idempotent migration check. If you change the application image, run `docker compose run --rm migrate` before starting the new Atlas container.
+The `provision` and `migrate` services are one-shot; restarting them reruns the idempotent provisioning and migration checks. If you change the application image, run `docker compose run --rm provision`, then `docker compose run --rm migrate`, before starting the new Atlas container.
 
 Stop and remove containers while preserving the named PostgreSQL volume:
 
@@ -246,17 +263,17 @@ docker compose exec -T postgres sh -c \
   < /tmp/atlas-YYYYMMDD-HHMMSS.backup
 ```
 
-Do not restore over the live database while Atlas is running. For disaster recovery, stop Atlas, restore into a fresh database or fresh volume, point `POSTGRES_DB` at the restored database if needed, run `docker compose run --rm migrate`, start Atlas, and verify `/readyz` and a known record. If the restored schema is newer than the application image, startup fails safely; deploy the matching image rather than forcing it. Restore testing does not replace a documented recovery plan, retention policy, and restore drills.
+Do not restore over the live database while Atlas is running. For disaster recovery, stop Atlas, restore into a fresh database or fresh volume, point `POSTGRES_DB` at the restored database if needed, run `docker compose run --rm provision` with `ATLAS_PROVISION_MODE=upgrade`, then `docker compose run --rm migrate`, start Atlas, and verify `/readyz` and a known record. The restore uses `--no-owner` and `--no-acl`, so provisioning must reapply ownership and the explicit ACL matrix. If the restored schema is newer than the application image, startup fails safely; deploy the matching image rather than forcing it. Restore testing does not replace a documented recovery plan, retention policy, and restore drills.
 
 ## Controlled staging notes
 
 - Use a reviewed image digest for `ATLAS_IMAGE`; the local Compose build tag is not an immutable deployment artifact.
-- Inject `POSTGRES_PASSWORD` from the host secret manager rather than storing it in a long-lived `.env` file where possible.
+- Inject `POSTGRES_PASSWORD`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD` from the host secret manager rather than storing them in a long-lived `.env` file where possible.
 - Keep `ATLAS_BIND_ADDRESS=127.0.0.1` and terminate TLS at a trusted reverse proxy, or restrict the published port with a host firewall.
 - Run one Atlas replica for this MVP. Rate-limit state is in memory per process, and the webhook worker is designed for a single deployment rather than a horizontally scaled fleet.
 - Do not publish the PostgreSQL port. Use `docker compose exec` for operator access.
 - Do not share `docker compose config` output when a populated environment is loaded; Compose renders environment values.
 - Back up the database before upgrades. Run the explicit `atlas migrate` step before starting the new application image. Atlas does not run migrations at startup and does not run down migrations automatically.
 - Review the pinned PostgreSQL image digest and Atlas image digest as part of dependency updates.
-- The Distroless Atlas image has no shell or package manager. Use `docker exec` only with the Atlas binary's supported commands, such as `migrate`, `healthcheck`, and `provision-key`.
+- The Distroless Atlas image has no shell or package manager. Use `docker exec` only with the Atlas binary's supported commands, such as `provision`, `migrate`, `db-check`, `healthcheck`, and `provision-key`.
 - This Compose topology does not provide HA, cross-host replication, automated failover, or a managed secrets store. Those require a platform-level deployment.

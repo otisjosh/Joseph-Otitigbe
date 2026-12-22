@@ -1,0 +1,166 @@
+# PostgreSQL role model
+
+Atlas uses three PostgreSQL roles. The split keeps migration authority away from
+the long-running HTTP process and keeps the bootstrap credentials out of both
+the migration and runtime containers.
+
+| Role | Purpose | Required privileges |
+| --- | --- | --- |
+| bootstrap | Creates roles and performs the one-time ownership transfer. | Owns the database and application objects, or is a superuser. Never used by the runtime. |
+| migration | Runs `atlas migrate` and owns the application tables and sequences. | `CONNECT`, schema `USAGE` and `CREATE`, ownership of every application table and sequence. No `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`, `INHERIT`, database `CREATE`, or database `TEMPORARY`. |
+| runtime | Serves HTTP requests and `provision-key`. | `CONNECT`, schema `USAGE`, exactly the table privileges in `internal/postgres/privileges.go`, and sequence `USAGE`. No DDL, no ownership, no migration-ledger writes, no `TEMPORARY`, and no role memberships. |
+
+All roles are created with `NOINHERIT`. A runtime role with any membership, or a
+migration role with administrative attributes, fails startup and `atlas db-check`.
+
+## Connection settings
+
+Use separate settings for each connection. `migrate` never falls back to
+`DATABASE_URL`.
+
+| Setting | Used by |
+| --- | --- |
+| `ATLAS_BOOTSTRAP_DATABASE_URL` | `atlas provision` |
+| `ATLAS_MIGRATION_DATABASE_URL` | `atlas migrate` |
+| `DATABASE_URL` | the HTTP server, `atlas provision-key`, and `atlas db-check` |
+
+The role names are configured with `ATLAS_BOOTSTRAP_ROLE`,
+`ATLAS_MIGRATION_ROLE`, and `ATLAS_RUNTIME_ROLE`. `ATLAS_DATABASE_NAME` must
+match the database in each URL. Passwords can be supplied by the URL or by
+`PGPASSWORD`; never commit a populated URL or environment file.
+
+## Fresh installation
+
+```sh
+export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://atlas:<bootstrap-password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<migration-password>@localhost:5432/atlas?sslmode=disable'
+export DATABASE_URL='postgres://atlas_runtime:<runtime-password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_BOOTSTRAP_ROLE=atlas
+export ATLAS_MIGRATION_ROLE=atlas_migrator
+export ATLAS_RUNTIME_ROLE=atlas_runtime
+export ATLAS_DATABASE_NAME=atlas
+export ATLAS_MIGRATION_PASSWORD='<migration-password>'
+export ATLAS_RUNTIME_PASSWORD='<runtime-password>'
+
+go run ./cmd/atlas provision
+go run ./cmd/atlas migrate
+go run ./cmd/atlas db-check
+go run ./cmd/atlas provision-key --name initial-admin --role admin
+```
+
+`provision` with `ATLAS_PROVISION_MODE=fresh` refuses to continue if any
+application table already exists. Use `upgrade` for an existing database and
+for idempotent restarts.
+
+## Existing database upgrade
+
+Take and verify a backup first. Then stop the application, run the provisioning
+and migration commands with the new image, and start the application again:
+
+```sh
+export ATLAS_PROVISION_MODE=upgrade
+go run ./cmd/atlas provision
+go run ./cmd/atlas migrate
+go run ./cmd/atlas db-check
+```
+
+`provision` creates missing roles, sets role attributes, removes direct and
+PUBLIC database/schema privileges that are broader than the role model, and
+transfers ownership. It never resets an existing role password.
+
+### Ownership transfer procedure
+
+The code performs the following procedure inside one transaction. A manual
+operator can use the same ordering.
+
+1. Connect as the bootstrap role. Verify the current owner of every object:
+
+   ```sql
+   SELECT c.relname, c.relkind, pg_get_userbyid(c.relowner) AS owner
+   FROM pg_class c
+   JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'public'
+     AND c.relkind IN ('r', 'S')
+   ORDER BY c.relkind, c.relname;
+   ```
+
+   The target owner for every application table, the migration ledger
+   (`atlas_schema_migrations`), and every application sequence is the migration
+   role. The `public` schema and the database remain owned by the bootstrap
+   role; the migration role receives schema `CREATE`, not schema ownership.
+
+2. The bootstrap role must be able to `SET ROLE` to each current owner, or be a
+   superuser. The current owner must be able to `SET ROLE` to the migration
+   role, or be a superuser. This is PostgreSQL's requirement for
+   `ALTER ... OWNER TO`.
+
+3. For each current owner, assume that owner and transfer every object it owns:
+
+   ```sql
+   SET LOCAL ROLE <current_owner>;
+   ALTER TABLE public.<table> OWNER TO <migration_role>;
+   ALTER SEQUENCE public.<sequence> OWNER TO <migration_role>;
+   RESET ROLE;
+   ```
+
+   The bootstrap role must not become the final owner. It may temporarily
+   assume an existing owner to execute the transfer.
+
+4. Apply the privilege order explicitly:
+
+   ```sql
+   REVOKE TEMPORARY, CREATE ON DATABASE <database> FROM PUBLIC;
+   REVOKE ALL PRIVILEGES ON DATABASE <database> FROM <migration_role>, <runtime_role>;
+   GRANT CONNECT ON DATABASE <database> TO <migration_role>, <runtime_role>;
+   REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC;
+   REVOKE ALL PRIVILEGES ON SCHEMA public FROM <migration_role>, <runtime_role>;
+   GRANT USAGE ON SCHEMA public TO <migration_role>, <runtime_role>;
+   GRANT CREATE ON SCHEMA public TO <migration_role>;
+   ```
+
+   Revoke before granting. Runtime never receives schema `CREATE` or database
+   `CREATE`/`TEMPORARY`.
+
+5. Run `atlas migrate`. It discovers sequence names from `pg_depend` and the
+   PostgreSQL catalogs; it does not assume names such as `<table>_id_seq`.
+   After the migrations, `atlas migrate` reconciles the runtime ACL matrix.
+
+6. Run `atlas db-check` with the runtime URL. It uses effective privilege
+   functions (`has_table_privilege`, `has_sequence_privilege`,
+   `has_schema_privilege`, and `has_database_privilege`), not only direct
+   grants. It fails if `PUBLIC` still confers `TEMPORARY`, if the runtime role
+   owns an object, if it has a membership, or if an unexpected table/sequence
+   is reachable.
+
+## Runtime ACL enforcement for future migrations
+
+`runtimeTablePrivileges` in `internal/postgres/privileges.go` is the source of
+truth. For a new table:
+
+1. Add its exact runtime privileges to that manifest.
+2. Add the migration and its sequence, if any, to the migration set.
+3. Do not use `ALTER DEFAULT PRIVILEGES ... GRANT ...` for runtime DML. There is
+   no broad default DML grant in this repository.
+4. Run `atlas migrate`. `ReconcileRuntimePrivileges` revokes PUBLIC and direct
+   runtime privileges, then grants only the manifest entries for that table and
+   `USAGE` for its discovered sequences.
+5. Run `atlas db-check`. An unknown table in the application schema fails the
+   check until it is added to the manifest and granted explicitly.
+
+The runtime role can insert records and API keys, but it cannot create or alter
+tables, truncate tables, write the migration ledger, create temporary objects,
+or assume the migration role. These are covered by integration tests in
+`internal/postgres/privileges_integration_test.go` and
+`cmd/atlas/schema_integration_test.go`.
+
+## Troubleshooting
+
+- `migration_privileges_invalid`: the migration URL is not connected as the
+  configured migration role, the role has an administrative attribute or
+  `INHERIT`, or the application objects are owned by another role. Run
+  `atlas provision` in `upgrade` mode as the bootstrap role.
+- `database_acl_check_failed`: the runtime role has a missing or extra
+  privilege, a membership, or `PUBLIC` still grants `TEMPORARY`. Run
+  `atlas migrate` to reconcile, then `atlas db-check`.
+- `current_database ... does not match`: `ATLAS_DATABASE_NAME` does not match
+  the database in the URL.

@@ -23,6 +23,41 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  provision:
+    image: ${ATLAS_IMAGE:-atlas:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["provision"]
+    environment:
+      ATLAS_BOOTSTRAP_DATABASE_URL: "postgres://${POSTGRES_USER:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}"
+      ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
+      ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
+      ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
+      ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
+      ATLAS_PROVISION_MODE: "${ATLAS_PROVISION_MODE:-upgrade}"
+      ATLAS_MIGRATION_PASSWORD: "${ATLAS_MIGRATION_PASSWORD:?Set ATLAS_MIGRATION_PASSWORD in .env or the environment}"
+      ATLAS_RUNTIME_PASSWORD: "${ATLAS_RUNTIME_PASSWORD:?Set ATLAS_RUNTIME_PASSWORD in .env or the environment}"
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   migrate:
     image: ${ATLAS_IMAGE:-atlas:local}
     build:
@@ -32,10 +67,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      provision:
+        condition: service_completed_successfully
     command: ["migrate"]
     environment:
-      DATABASE_URL: "postgres://${POSTGRES_USER:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
-      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}"
+      ATLAS_MIGRATION_DATABASE_URL: "postgres://${ATLAS_MIGRATION_ROLE:-atlas_migrator}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      PGPASSWORD: "${ATLAS_MIGRATION_PASSWORD:?Set ATLAS_MIGRATION_PASSWORD in .env or the environment}"
+      ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
+      ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
+      ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
       ATLAS_MIGRATION_TIMEOUT: "${ATLAS_MIGRATION_TIMEOUT:-10m}"
       ATLAS_MIGRATION_LOCK_TIMEOUT: "${ATLAS_MIGRATION_LOCK_TIMEOUT:-30s}"
       ATLAS_MIGRATION_STATEMENT_TIMEOUT: "${ATLAS_MIGRATION_STATEMENT_TIMEOUT:-10m}"
@@ -66,8 +106,12 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: "postgres://${POSTGRES_USER:-atlas}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
-      PGPASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or the environment}"
+      DATABASE_URL: "postgres://${ATLAS_RUNTIME_ROLE:-atlas_runtime}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      PGPASSWORD: "${ATLAS_RUNTIME_PASSWORD:?Set ATLAS_RUNTIME_PASSWORD in .env or the environment}"
+      ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
+      ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
+      ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
+      ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
       ATLAS_ADDR: "0.0.0.0:8080"
       ATLAS_HEALTHCHECK_URL: "http://127.0.0.1:8080/readyz"
       ATLAS_ADMIN_DIR: "${ATLAS_ADMIN_DIR:-web/dist}"

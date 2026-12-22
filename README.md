@@ -8,17 +8,33 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 - Node.js 22.12 or newer with npm 10.9.2 or newer to build the admin dashboard.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - Docker Engine with the Compose v2 plugin for the complete local stack.
-- A PostgreSQL database role authorized to run the explicit migration command. The runtime role must be able to use the migrated tables and read the migration ledger.
+- Separate PostgreSQL bootstrap, migration, and runtime roles. The migration role owns the application tables and sequences; the runtime role receives only the explicit DML and sequence privileges it needs. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md).
 
 ## PostgreSQL and environment setup
 
-Install and start PostgreSQL 16 using your platform's package manager or approved development environment. Create a local database named `atlas` (for example, with `createdb atlas`) and configure its local role according to your PostgreSQL installation.
+Install and start PostgreSQL 16 using your platform's package manager or approved development environment. Create a local database named `atlas` (for example, with `createdb atlas`) and a bootstrap role that owns it, according to your PostgreSQL installation.
 
-Set `DATABASE_URL` from your local environment or approved secret manager. For direct `go run` processes, export values into the environment; Go does not load `.env` files automatically. For Docker Compose, copy `.env.example` to `.env`; Compose uses it for variable interpolation and passes the password separately as `PGPASSWORD`, so the password is not placed in `DATABASE_URL`. Never commit populated environment files or credentials. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete Compose runbook.
+Set the bootstrap, migration, and runtime connection settings from your local environment or approved secret manager. For direct `go run` processes, export values into the environment; Go does not load `.env` files automatically. For Docker Compose, copy `.env.example` to `.env`; Compose uses it for variable interpolation and passes passwords separately as `PGPASSWORD`, so passwords are not placed in URLs. Never commit populated environment files or credentials. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md) for the role model and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete Compose runbook.
 
 ```sh
-export DATABASE_URL='postgres://<user>:<password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://<bootstrap-user>:<password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<password>@localhost:5432/atlas?sslmode=disable'
+export DATABASE_URL='postgres://atlas_runtime:<password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_BOOTSTRAP_ROLE='<bootstrap-user>'
+export ATLAS_MIGRATION_ROLE='atlas_migrator'
+export ATLAS_RUNTIME_ROLE='atlas_runtime'
+export ATLAS_DATABASE_NAME='atlas'
+export ATLAS_MIGRATION_PASSWORD='<migration-password>'
+export ATLAS_RUNTIME_PASSWORD='<runtime-password>'
 export ATLAS_ADDR=':8080'
+```
+
+For a fresh database, create the roles and ownership model once, then migrate and verify:
+
+```sh
+go run ./cmd/atlas provision
+go run ./cmd/atlas migrate
+go run ./cmd/atlas db-check
 ```
 
 Atlas also applies bounded request-abuse controls. Defaults are:
@@ -39,15 +55,17 @@ Use `sslmode=disable` only for trusted local PostgreSQL. Require TLS for deploye
 
 ## Database migrations
 
-Atlas separates schema migration from application startup. Run the explicit migration command before starting the API:
+Atlas separates schema migration from application startup. Run the explicit migration command before starting the API, using the migration URL rather than the runtime URL:
 
 ```sh
 go run ./cmd/atlas migrate
 ```
 
+`atlas migrate` verifies that the connection is the configured migration role, applies pending forward migrations, and then reconciles the runtime ACL matrix. It never falls back to `DATABASE_URL`.
+
 `atlas migrate` applies pending forward migrations in one transaction, records them in `atlas_schema_migrations`, verifies the resulting schema, logs the from/to version and duration, and exits non-zero on failure. A PostgreSQL advisory transaction lock serializes concurrent migration processes. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files and never runs down migrations or automatically drops or rewrites existing tables.
 
-The application and `provision-key` only verify schema compatibility; they do not execute migrations. This binary supports schema version **15 exactly**. Startup fails clearly if the database is older, newer, missing a migration, or contains an unknown migration version. The compatibility range is defined in `internal/postgres/migrate.go`; a future expand-contract release may widen it only with compatibility tests.
+The application and `provision-key` verify schema compatibility and the runtime privilege model; they do not execute migrations. This binary supports schema version **15 exactly**. Startup fails clearly if the database is older, newer, missing a migration, or contains an unknown migration version. The compatibility range is defined in `internal/postgres/migrate.go`; a future expand-contract release may widen it only with compatibility tests.
 
 Migration limits are independently configurable:
 
@@ -59,16 +77,17 @@ ATLAS_MIGRATION_STATEMENT_TIMEOUT=10m
 
 `ATLAS_MIGRATION_TIMEOUT` bounds the whole command. `ATLAS_MIGRATION_LOCK_TIMEOUT` bounds waiting for the advisory lock and other database locks. `ATLAS_MIGRATION_STATEMENT_TIMEOUT` bounds individual SQL statements. All values must be valid Go durations.
 
-For a fresh database, create the database and role, set `DATABASE_URL`, run `atlas migrate`, then start Atlas and provision the first administrator key. For an existing database, take and verify a backup, test the new image and migration against staging or a restored copy, run `atlas migrate`, then start the new application version. Keep a restorable backup available; schema downgrade is not automated. The migration 8 down SQL drops `expires_at` and discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses. Do not run down migrations as routine rollback; coordinate a reviewed restore or explicit policy decision before downgrading.
+For a fresh database, create the database and bootstrap role, set the three connection URLs, run `atlas provision`, run `atlas migrate`, run `atlas db-check`, then start Atlas and provision the first administrator key. For an existing database, take and verify a backup, test the new image and migration against staging or a restored copy, run `atlas provision` in `upgrade` mode, run `atlas migrate`, then start the new application version. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md#existing-database-upgrade) for the ownership-transfer procedure. Keep a restorable backup available; schema downgrade is not automated. The migration 8 down SQL drops `expires_at` and discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses. Do not run down migrations as routine rollback; coordinate a reviewed restore or explicit policy decision before downgrading.
 
 If startup reports a newer schema, the binary is older than the database. Do not try to force it to start: deploy the matching newer application image or restore a compatible database. If startup reports an older or incomplete schema, run `atlas migrate` with the matching image and verify the migration ledger before retrying.
 
 ## Run Atlas locally
 
-Apply migrations before starting the API or provisioning a key:
+Apply migrations before starting the API or provisioning a key. The runtime role intentionally cannot run migrations:
 
 ```sh
 go run ./cmd/atlas migrate
+go run ./cmd/atlas db-check
 ```
 
 Provision the first administrator key from an authorized operator shell:
@@ -111,12 +130,13 @@ When `ATLAS_REQUIRE_HTTPS=true`, set `ATLAS_PUBLIC_URL` to the public HTTPS orig
 
 ## Run the complete stack with Docker Compose
 
-The repository includes `compose.yaml` for Atlas and PostgreSQL. It creates a persistent PostgreSQL volume, runs a one-shot `migrate` service after PostgreSQL is healthy, starts Atlas only after migration succeeds, runs Atlas as UID/GID `65532` with a read-only root filesystem and dropped capabilities, and health-checks Atlas through `/readyz`.
+The repository includes `compose.yaml` for Atlas and PostgreSQL. It creates a persistent PostgreSQL volume, runs a one-shot `provision` service to create the bootstrap/migration/runtime role model, runs a one-shot `migrate` service with the migration role, starts Atlas with the runtime role only after migration succeeds, runs Atlas as UID/GID `65532` with a read-only root filesystem and dropped capabilities, and health-checks Atlas through `/readyz`.
 
 ```sh
 cp .env.example .env
 chmod 600 .env
-# Set POSTGRES_PASSWORD in .env, for example with: openssl rand -base64 32
+# Set POSTGRES_PASSWORD, ATLAS_MIGRATION_PASSWORD, and ATLAS_RUNTIME_PASSWORD in .env.
+# Generate each independently with: openssl rand -base64 32
 docker compose up -d --build
 docker compose ps
 curl -fsS http://127.0.0.1:8080/healthz
@@ -142,7 +162,7 @@ Build the multi-stage image from the repository root:
 docker build --pull -t atlas:local .
 ```
 
-The runtime image contains the statically compiled Atlas binary on a minimal Distroless base and runs as UID/GID 65532. It has no shell or package manager. It includes a Docker health check that runs `/atlas healthcheck` against the local `/readyz` endpoint. Start the API with `DATABASE_URL` supplied by the host environment or your deployment's secret manager:
+The runtime image contains the statically compiled Atlas binary on a minimal Distroless base and runs as UID/GID 65532. It has no shell or package manager. It includes a Docker health check that runs `/atlas healthcheck` against the local `/readyz` endpoint. Start the API with the runtime `DATABASE_URL` supplied by the host environment or your deployment's secret manager. Run `provision` and `migrate` first with their separate URLs:
 
 ```sh
 docker run --rm --name atlas -p 8080:8080 \
@@ -153,7 +173,12 @@ docker run --rm --name atlas -p 8080:8080 \
 Do not put the database URL in the Dockerfile, image build arguments, shell history, or committed files. When PostgreSQL runs in Docker Compose, use its service name as the database host. From Docker Desktop, use the supported host gateway name when PostgreSQL runs on the host; container `localhost` refers to the Atlas container itself. Run the migration command once before starting the API container:
 
 ```sh
-docker run --rm --env DATABASE_URL --entrypoint /atlas atlas:local migrate
+docker run --rm --env ATLAS_BOOTSTRAP_DATABASE_URL --env ATLAS_MIGRATION_DATABASE_URL \
+  --env ATLAS_BOOTSTRAP_ROLE --env ATLAS_MIGRATION_ROLE --env ATLAS_RUNTIME_ROLE \
+  --env ATLAS_DATABASE_NAME --env ATLAS_MIGRATION_PASSWORD --env ATLAS_RUNTIME_PASSWORD \
+  --entrypoint /atlas atlas:local provision
+docker run --rm --env ATLAS_MIGRATION_DATABASE_URL --env ATLAS_MIGRATION_ROLE \
+  --env ATLAS_RUNTIME_ROLE --env ATLAS_DATABASE_NAME --entrypoint /atlas atlas:local migrate
 ```
 
 If you change `ATLAS_ADDR`, also set `ATLAS_HEALTHCHECK_URL` to the matching local probe URL.
@@ -223,7 +248,7 @@ The repository's `redocly.yaml` checks OpenAPI structure and references and trea
 
 ## Tests and static analysis
 
-Set `DATABASE_URL` to a PostgreSQL 16 test database before running the full suite. Integration tests skip when it is unset. GitHub Actions provisions a disposable PostgreSQL 16 service.
+Set `DATABASE_URL` and `ATLAS_TEST_ADMIN_DATABASE_URL` to a PostgreSQL 16 test database before running the full suite. The admin URL is used to create per-test schemas and disposable databases; `DATABASE_URL` is the normal integration-test connection. Create `atlas_migrator` and `atlas_runtime` roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`, grant the migration role schema `CREATE`, and set `ATLAS_BOOTSTRAP_ROLE` (the test database owner, often `postgres`), `ATLAS_MIGRATION_ROLE`, `ATLAS_RUNTIME_ROLE`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD`. Integration tests skip when the URLs are unset. GitHub Actions provisions the roles and a disposable PostgreSQL 16 service.
 
 ```sh
 go test ./cmd/... ./internal/...

@@ -27,6 +27,14 @@ jobs:
           --health-retries 5
     env:
       DATABASE_URL: postgres://postgres@localhost:5432/atlas_test?sslmode=disable
+      ATLAS_TEST_ADMIN_DATABASE_URL: postgres://postgres@localhost:5432/atlas_test?sslmode=disable
+      ATLAS_DATABASE_NAME: atlas_test
+      ATLAS_BOOTSTRAP_ROLE: postgres
+      ATLAS_MIGRATION_ROLE: atlas_migrator
+      ATLAS_RUNTIME_ROLE: atlas_runtime
+      ATLAS_MIGRATION_PASSWORD: ci-migration-password
+      ATLAS_RUNTIME_PASSWORD: ci-runtime-password
+      ATLAS_MIGRATION_DATABASE_URL: postgres://atlas_migrator:ci-migration-password@localhost:5432/atlas_test?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -53,6 +61,19 @@ jobs:
         with:
           go-version: "1.26.12"
           cache: true
+      - name: Provision least-privilege database roles
+        run: |
+          PGPASSWORD= psql -h localhost -U postgres -d atlas_test -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE atlas_migrator LOGIN PASSWORD 'ci-migration-password'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
+          CREATE ROLE atlas_runtime LOGIN PASSWORD 'ci-runtime-password'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
+          REVOKE TEMPORARY, CREATE ON DATABASE atlas_test FROM PUBLIC;
+          REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+          GRANT CONNECT ON DATABASE atlas_test TO atlas_migrator, atlas_runtime;
+          GRANT USAGE, CREATE ON SCHEMA public TO atlas_migrator;
+          GRANT USAGE ON SCHEMA public TO atlas_runtime;
+          SQL
       - name: Apply database migrations explicitly
         run: go run ./cmd/atlas migrate
       # `./...` also walks the JavaScript dependency tree under web/node_modules.
@@ -75,6 +96,8 @@ jobs:
     timeout-minutes: 40
     env:
       POSTGRES_PASSWORD: compose-ci-not-a-secret
+      ATLAS_MIGRATION_PASSWORD: compose-ci-migration-not-a-secret
+      ATLAS_RUNTIME_PASSWORD: compose-ci-runtime-not-a-secret
       ATLAS_IMAGE: atlas:ci
       ATLAS_PORT: "18080"
       ATLAS_RATE_LIMIT_PER_KEY: "10000"
@@ -128,14 +151,16 @@ jobs:
             fi
             sleep 2
           done
-          docker compose logs --no-color atlas postgres migrate
+          docker compose logs --no-color atlas postgres provision migrate
           exit 1
       - name: Verify probes and migrations
         run: |
           curl --fail --silent --show-error http://127.0.0.1:18080/healthz
           curl --fail --silent --show-error http://127.0.0.1:18080/readyz
           curl --fail --silent --show-error http://127.0.0.1:18080/admin/ | grep -q '<div id="root">'
+          docker compose logs --no-color provision | grep -q 'provision_completed'
           docker compose logs --no-color migrate | grep -q 'migration_completed'
+          docker compose exec -T atlas /atlas db-check
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 15)"' | grep -qx t
       - name: Seed deterministic webhook replay fixture
         run: |
@@ -175,7 +200,7 @@ jobs:
             echo "No E2E credentials were recorded for leak checking"
             exit 1
           fi
-          if docker compose logs --no-color atlas postgres migrate 2>&1 | grep -Ff "$SECRET_PATTERNS" >/dev/null; then
+          if docker compose logs --no-color atlas postgres provision migrate 2>&1 | grep -Ff "$SECRET_PATTERNS" >/dev/null; then
             echo "An E2E credential appeared in container logs"
             exit 1
           fi
@@ -197,7 +222,7 @@ jobs:
         if: failure() && steps.secret-check.outcome == 'success'
         run: |
           docker compose ps
-          docker compose logs --no-color atlas postgres migrate
+          docker compose logs --no-color atlas postgres provision migrate
       - name: Verify PostgreSQL data survives restart
         run: |
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "CREATE TABLE IF NOT EXISTS compose_persistence_probe (id integer PRIMARY KEY); INSERT INTO compose_persistence_probe (id) VALUES (1) ON CONFLICT DO NOTHING;"'
@@ -216,7 +241,7 @@ jobs:
             fi
             sleep 2
             if [ "$attempt" -eq 60 ]; then
-              docker compose logs --no-color atlas postgres migrate
+              docker compose logs --no-color atlas postgres provision migrate
               exit 1
             fi
           done
@@ -233,7 +258,7 @@ jobs:
             fi
             sleep 2
             if [ "$attempt" -eq 60 ]; then
-              docker compose logs --no-color atlas postgres migrate
+              docker compose logs --no-color atlas postgres provision migrate
               exit 1
             fi
           done
