@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/auth"
 )
 
 func TestCreateValidatesAndDetectsDuplicates(t *testing.T) {
@@ -123,6 +125,15 @@ func TestEmailValidation(t *testing.T) {
 
 func performRequest(handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	return res
+}
+
+func performIdempotentRequest(handler http.Handler, method, path, body, key string, actorID int64) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req = req.WithContext(auth.ContextWithPrincipal(req.Context(), auth.Principal{KeyID: actorID, Role: auth.RoleWriter}))
+	req.Header.Set(IdempotencyHeader, key)
 	res := httptest.NewRecorder()
 	handler.ServeHTTP(res, req)
 	return res
@@ -343,6 +354,195 @@ func TestHandlerUpdateAndDelete(t *testing.T) {
 	}
 }
 
+func TestHandlerIdempotentSingleRecordCreation(t *testing.T) {
+	store := NewStore()
+	handler := NewHandler(store)
+	body := `{"name":"Ada Lovelace","email":"ada@example.com"}`
+
+	first := performIdempotentRequest(handler, http.MethodPost, "/records", body, "single-key", 7)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first idempotent create = %d %q, want 201", first.Code, first.Body.String())
+	}
+	second := performIdempotentRequest(handler, http.MethodPost, "/records", body, "single-key", 7)
+	if second.Code != http.StatusCreated || second.Body.String() != first.Body.String() {
+		t.Fatalf("replayed create = %d %q, want 201 %q", second.Code, second.Body.String(), first.Body.String())
+	}
+	if len(store.records) != 1 {
+		t.Fatalf("records after replay = %d, want 1", len(store.records))
+	}
+
+	different := performIdempotentRequest(handler, http.MethodPost, "/records", `{"name":"Grace Hopper","email":"grace@example.com"}`, "single-key", 7)
+	if different.Code != http.StatusConflict || !strings.Contains(different.Body.String(), "idempotency_key_reused") {
+		t.Fatalf("different payload = %d %q, want 409 idempotency_key_reused", different.Code, different.Body.String())
+	}
+	if len(store.records) != 1 {
+		t.Fatalf("records after conflict = %d, want 1", len(store.records))
+	}
+}
+
+func TestHandlerIdempotentBulkCreation(t *testing.T) {
+	store := NewStore()
+	handler := NewHandler(store)
+	body := `{"records":[{"name":"Ada Lovelace","email":"ada@example.com"},{"name":"Grace Hopper","email":"grace@example.com"}]}`
+
+	first := performIdempotentRequest(handler, http.MethodPost, "/records/bulk", body, "bulk-key", 7)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first idempotent bulk create = %d %q, want 201", first.Code, first.Body.String())
+	}
+	second := performIdempotentRequest(handler, http.MethodPost, "/records/bulk", body, "bulk-key", 7)
+	if second.Code != http.StatusCreated || second.Body.String() != first.Body.String() {
+		t.Fatalf("replayed bulk create = %d %q, want 201 %q", second.Code, second.Body.String(), first.Body.String())
+	}
+	if len(store.records) != 2 {
+		t.Fatalf("records after bulk replay = %d, want 2", len(store.records))
+	}
+
+	different := performIdempotentRequest(handler, http.MethodPost, "/records/bulk", `{"records":[{"name":"Alan Turing","email":"alan@example.com"}]}`, "bulk-key", 7)
+	if different.Code != http.StatusConflict || !strings.Contains(different.Body.String(), "idempotency_key_reused") {
+		t.Fatalf("different bulk payload = %d %q, want 409 idempotency_key_reused", different.Code, different.Body.String())
+	}
+	if len(store.records) != 2 {
+		t.Fatalf("records after bulk conflict = %d, want 2", len(store.records))
+	}
+}
+
+func TestHandlerIdempotencyScopeIsPerActorAndEndpoint(t *testing.T) {
+	store := NewStore()
+	handler := NewHandler(store)
+	key := "shared-key"
+
+	if res := performIdempotentRequest(handler, http.MethodPost, "/records", `{"name":"Ada","email":"ada@example.com"}`, key, 7); res.Code != http.StatusCreated {
+		t.Fatalf("single create = %d %q, want 201", res.Code, res.Body.String())
+	}
+	if res := performIdempotentRequest(handler, http.MethodPost, "/records/bulk", `{"records":[{"name":"Grace","email":"grace@example.com"}]}`, key, 7); res.Code != http.StatusCreated {
+		t.Fatalf("bulk create with same key = %d %q, want 201", res.Code, res.Body.String())
+	}
+	if res := performIdempotentRequest(handler, http.MethodPost, "/records", `{"name":"Katherine","email":"katherine@example.com"}`, key, 8); res.Code != http.StatusCreated {
+		t.Fatalf("other actor create with same key = %d %q, want 201", res.Code, res.Body.String())
+	}
+	if len(store.records) != 3 {
+		t.Fatalf("records after scoped creates = %d, want 3", len(store.records))
+	}
+}
+
+func TestHandlerValidatesIdempotencyKey(t *testing.T) {
+	handler := NewHandler(NewStore())
+	for _, test := range []struct {
+		name string
+		key  string
+	}{
+		{"empty", ""},
+		{"too long", strings.Repeat("a", MaxIdempotencyKeyLength+1)},
+		{"space", "bad key"},
+		{"control", "bad\tkey"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			res := performIdempotentRequest(handler, http.MethodPost, "/records", `{"name":"Ada","email":"ada@example.com"}`, test.key, 7)
+			if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "invalid_idempotency_key") {
+				t.Fatalf("key %q = %d %q, want 400 invalid_idempotency_key", test.key, res.Code, res.Body.String())
+			}
+		})
+	}
+
+	valid := performIdempotentRequest(handler, http.MethodPost, "/records", `{"name":"Max Key","email":"max-key@example.com"}`, strings.Repeat("a", MaxIdempotencyKeyLength), 7)
+	if valid.Code != http.StatusCreated {
+		t.Fatalf("maximum-length key = %d %q, want 201", valid.Code, valid.Body.String())
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/records", strings.NewReader(`{"name":"Ada","email":"ada@example.com"}`))
+	req = req.WithContext(auth.ContextWithPrincipal(req.Context(), auth.Principal{KeyID: 7, Role: auth.RoleWriter}))
+	req.Header.Add(IdempotencyHeader, "first")
+	req.Header.Add(IdempotencyHeader, "second")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "invalid_idempotency_key") {
+		t.Fatalf("duplicate headers = %d %q, want 400 invalid_idempotency_key", res.Code, res.Body.String())
+	}
+
+	withoutPrincipal := httptest.NewRequest(http.MethodPost, "/records", strings.NewReader(`{"name":"Ada","email":"ada@example.com"}`))
+	withoutPrincipal.Header.Set(IdempotencyHeader, "no-principal")
+	res = httptest.NewRecorder()
+	handler.ServeHTTP(res, withoutPrincipal)
+	if res.Code != http.StatusUnauthorized || !strings.Contains(res.Body.String(), "authentication_required") {
+		t.Fatalf("key without principal = %d %q, want 401 authentication_required", res.Code, res.Body.String())
+	}
+}
+
+func TestHandlerWithoutIdempotencyKeyRemainsBackwardCompatible(t *testing.T) {
+	store := NewStore()
+	handler := NewHandler(store)
+	body := `{"name":"Ada","email":"ada@example.com"}`
+	if res := performRequest(handler, http.MethodPost, "/records", body); res.Code != http.StatusCreated {
+		t.Fatalf("first create without key = %d %q, want 201", res.Code, res.Body.String())
+	}
+	if res := performRequest(handler, http.MethodPost, "/records", body); res.Code != http.StatusConflict {
+		t.Fatalf("second create without key = %d %q, want 409 duplicate_record", res.Code, res.Body.String())
+	}
+	if len(store.records) != 1 {
+		t.Fatalf("records without idempotency = %d, want 1", len(store.records))
+	}
+}
+
+func TestHandlerMapsIdempotencyStorageErrors(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		err        error
+		status     int
+		code       string
+		retryAfter string
+	}{
+		{"conflict", ErrIdempotencyConflict, http.StatusConflict, "idempotency_key_reused", ""},
+		{"in progress", ErrIdempotencyInProgress, http.StatusConflict, "idempotency_in_progress", "1"},
+		{"invalid record", ErrInvalidRecord, http.StatusBadRequest, "invalid_record", ""},
+		{"unavailable", ErrUnavailable, http.StatusServiceUnavailable, "storage_unavailable", ""},
+		{"generic", errors.New("driver detail must not leak"), http.StatusInternalServerError, "internal_error", ""},
+		{"empty result", nil, http.StatusInternalServerError, "internal_error", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler := NewHandler(failedRepository{err: test.err})
+			res := performIdempotentRequest(handler, http.MethodPost, "/records", `{"name":"Ada","email":"ada@example.com"}`, "error-key", 7)
+			if res.Code != test.status || !strings.Contains(res.Body.String(), test.code) {
+				t.Fatalf("response = %d %q, want %d %s", res.Code, res.Body.String(), test.status, test.code)
+			}
+			if strings.Contains(res.Body.String(), "driver detail") {
+				t.Fatalf("response leaked storage detail: %q", res.Body.String())
+			}
+			if got := res.Header().Get("Retry-After"); got != test.retryAfter {
+				t.Fatalf("Retry-After = %q, want %q", got, test.retryAfter)
+			}
+		})
+	}
+}
+
+func TestStoreIdempotencyReplayConflictAndRetention(t *testing.T) {
+	store := NewStore()
+	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return clock }
+	ctx := context.Background()
+	scope := IdempotencyKey{ActorKeyID: 7, Operation: OperationRecordCreate, Key: "retained-key"}
+
+	first, err := store.CreateWithIdempotency(ctx, "Ada", "ada@example.com", scope)
+	if err != nil || first.Replayed {
+		t.Fatalf("first idempotent create = %+v, error = %v, want new result", first, err)
+	}
+	replay, err := store.CreateWithIdempotency(ctx, "Ada", "ada@example.com", scope)
+	if err != nil || !replay.Replayed || string(replay.Body) != string(first.Body) {
+		t.Fatalf("replay = %+v, error = %v, want stored result", replay, err)
+	}
+	if _, err := store.CreateWithIdempotency(ctx, "Grace", "grace@example.com", scope); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("different payload error = %v, want ErrIdempotencyConflict", err)
+	}
+
+	clock = clock.Add(IdempotencyRetention + time.Second)
+	afterExpiry, err := store.CreateWithIdempotency(ctx, "Grace", "grace@example.com", scope)
+	if err != nil || afterExpiry.Replayed {
+		t.Fatalf("create after retention = %+v, error = %v, want new result", afterExpiry, err)
+	}
+	if len(store.records) != 2 {
+		t.Fatalf("records after retention reuse = %d, want 2", len(store.records))
+	}
+}
+
 type failedRepository struct {
 	err error
 }
@@ -353,6 +553,14 @@ func (f failedRepository) Create(context.Context, string, string) (Record, error
 
 func (f failedRepository) BulkCreate(context.Context, []RecordInput) ([]Record, error) {
 	return nil, f.err
+}
+
+func (f failedRepository) CreateWithIdempotency(context.Context, string, string, IdempotencyKey) (IdempotentResult, error) {
+	return IdempotentResult{}, f.err
+}
+
+func (f failedRepository) BulkCreateWithIdempotency(context.Context, []RecordInput, IdempotencyKey) (IdempotentResult, error) {
+	return IdempotentResult{}, f.err
 }
 
 func (f failedRepository) Get(context.Context, int64) (Record, error) {

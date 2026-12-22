@@ -92,11 +92,14 @@ func TestAPIRouteContract(t *testing.T) {
 	webhookStore := postgres.NewWebhookStore(pool)
 	handler := routes(keyStore, recordStore, webhookStore, pool, newJSONLogger(io.Discard), nil, nil)
 	seenRequestIDs := make(map[string]bool)
-	request := func(method, path, token, body string) *httptest.ResponseRecorder {
+	request := func(method, path, token, body string, headers ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Add(headers[i], headers[i+1])
 		}
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, req)
@@ -651,4 +654,72 @@ func TestAPIRouteContract(t *testing.T) {
 	if bulkMethod.Header().Get("Allow") != http.MethodPost {
 		t.Fatalf("GET /records/bulk Allow = %q, want POST", bulkMethod.Header().Get("Allow"))
 	}
+
+	countRecords := func(email string) int {
+		t.Helper()
+		res := request(http.MethodGet, "/records?email="+email+"&limit=10", readerToken, "")
+		if res.Code != http.StatusOK {
+			t.Fatalf("GET /records?email=%s = %d %q", email, res.Code, res.Body.String())
+		}
+		var page struct {
+			Records []records.Record `json:"records"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil {
+			t.Fatalf("decode records for %s: %v", email, err)
+		}
+		return len(page.Records)
+	}
+
+	idempotentSingleBody := `{"name":"Idempotent One","email":"idempotent-one@example.test"}`
+	idempotentSingleFirst := request(http.MethodPost, "/records", writerToken, idempotentSingleBody, "Idempotency-Key", "contract-single-key")
+	if idempotentSingleFirst.Code != http.StatusCreated {
+		t.Fatalf("POST /records with idempotency key = %d %q, want 201", idempotentSingleFirst.Code, idempotentSingleFirst.Body.String())
+	}
+	idempotentSingleReplay := request(http.MethodPost, "/records", writerToken, idempotentSingleBody, "Idempotency-Key", "contract-single-key")
+	if idempotentSingleReplay.Code != http.StatusCreated || idempotentSingleReplay.Body.String() != idempotentSingleFirst.Body.String() {
+		t.Fatalf("idempotent single replay = %d %q, want original 201 %q", idempotentSingleReplay.Code, idempotentSingleReplay.Body.String(), idempotentSingleFirst.Body.String())
+	}
+	assertError(request(http.MethodPost, "/records", writerToken, `{"name":"Different","email":"idempotent-different@example.test"}`, "Idempotency-Key", "contract-single-key"), http.StatusConflict, "idempotency_key_reused")
+	if got := countRecords("idempotent-one@example.test"); got != 1 {
+		t.Fatalf("idempotent single record count = %d, want 1", got)
+	}
+
+	idempotentBulkBody := `{"records":[{"name":"Idempotent Bulk A","email":"idempotent-bulk-a@example.test"},{"name":"Idempotent Bulk B","email":"idempotent-bulk-b@example.test"}]}`
+	idempotentBulkFirst := request(http.MethodPost, "/records/bulk", writerToken, idempotentBulkBody, "Idempotency-Key", "contract-bulk-key")
+	if idempotentBulkFirst.Code != http.StatusCreated {
+		t.Fatalf("POST /records/bulk with idempotency key = %d %q, want 201", idempotentBulkFirst.Code, idempotentBulkFirst.Body.String())
+	}
+	idempotentBulkReplay := request(http.MethodPost, "/records/bulk", writerToken, idempotentBulkBody, "Idempotency-Key", "contract-bulk-key")
+	if idempotentBulkReplay.Code != http.StatusCreated || idempotentBulkReplay.Body.String() != idempotentBulkFirst.Body.String() {
+		t.Fatalf("idempotent bulk replay = %d %q, want original 201 %q", idempotentBulkReplay.Code, idempotentBulkReplay.Body.String(), idempotentBulkFirst.Body.String())
+	}
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"Different Bulk","email":"idempotent-bulk-different@example.test"}]}`, "Idempotency-Key", "contract-bulk-key"), http.StatusConflict, "idempotency_key_reused")
+	if got := countRecords("idempotent-bulk-a@example.test"); got != 1 {
+		t.Fatalf("idempotent bulk record count = %d, want 1", got)
+	}
+
+	failedSingleKey := "contract-failed-single-key"
+	assertError(request(http.MethodPost, "/records", writerToken, idempotentSingleBody, "Idempotency-Key", failedSingleKey), http.StatusConflict, "duplicate_record")
+	if res := request(http.MethodPost, "/records", writerToken, `{"name":"Corrected","email":"idempotent-corrected@example.test"}`, "Idempotency-Key", failedSingleKey); res.Code != http.StatusCreated {
+		t.Fatalf("retry after failed single create = %d %q, want 201", res.Code, res.Body.String())
+	}
+
+	failedBulkKey := "contract-failed-bulk-key"
+	assertError(request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"Duplicate","email":"idempotent-bulk-a@example.test"}]}`, "Idempotency-Key", failedBulkKey), http.StatusConflict, "duplicate_record")
+	if res := request(http.MethodPost, "/records/bulk", writerToken, `{"records":[{"name":"Corrected Bulk","email":"idempotent-bulk-corrected@example.test"}]}`, "Idempotency-Key", failedBulkKey); res.Code != http.StatusCreated {
+		t.Fatalf("retry after failed bulk create = %d %q, want 201", res.Code, res.Body.String())
+	}
+
+	sharedSingleBody := `{"name":"Shared Single","email":"idempotent-shared-single@example.test"}`
+	sharedBulkBody := `{"records":[{"name":"Shared Bulk","email":"idempotent-shared-bulk@example.test"}]}`
+	if res := request(http.MethodPost, "/records", writerToken, sharedSingleBody, "Idempotency-Key", "contract-shared-key"); res.Code != http.StatusCreated {
+		t.Fatalf("shared key single create = %d %q, want 201", res.Code, res.Body.String())
+	}
+	if res := request(http.MethodPost, "/records/bulk", writerToken, sharedBulkBody, "Idempotency-Key", "contract-shared-key"); res.Code != http.StatusCreated {
+		t.Fatalf("shared key bulk create = %d %q, want 201", res.Code, res.Body.String())
+	}
+
+	assertError(request(http.MethodPost, "/records", writerToken, idempotentSingleBody, "Idempotency-Key", strings.Repeat("a", records.MaxIdempotencyKeyLength+1)), http.StatusBadRequest, "invalid_idempotency_key")
+	assertError(request(http.MethodPost, "/records", writerToken, idempotentSingleBody, "Idempotency-Key", ""), http.StatusBadRequest, "invalid_idempotency_key")
+	assertError(request(http.MethodPost, "/records", writerToken, idempotentSingleBody, "Idempotency-Key", "first", "Idempotency-Key", "second"), http.StatusBadRequest, "invalid_idempotency_key")
 }

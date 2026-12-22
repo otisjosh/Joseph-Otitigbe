@@ -32,6 +32,28 @@ func (s *Store) Create(ctx context.Context, name, email string) (records.Record,
 }
 
 func (s *Store) BulkCreate(ctx context.Context, inputs []records.RecordInput) ([]records.Record, error) {
+	normalized, err := normalizeRecordInputs(inputs)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	created, err := insertRecords(ctx, tx, normalized)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
+	}
+	return created, nil
+}
+
+func normalizeRecordInputs(inputs []records.RecordInput) ([]records.RecordInput, error) {
 	if len(inputs) == 0 || len(inputs) > records.MaxBulkRecords {
 		return nil, records.ErrInvalidRecord
 	}
@@ -43,13 +65,10 @@ func (s *Store) BulkCreate(ctx context.Context, inputs []records.RecordInput) ([
 		}
 		normalized[i] = records.RecordInput{Name: name, Email: email}
 	}
+	return normalized, nil
+}
 
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
-	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
-
+func insertRecords(ctx context.Context, tx pgx.Tx, normalized []records.RecordInput) ([]records.Record, error) {
 	var actorID *int64
 	if principal, ok := auth.PrincipalFromContext(ctx); ok {
 		actorID = &principal.KeyID
@@ -59,7 +78,7 @@ func (s *Store) BulkCreate(ctx context.Context, inputs []records.RecordInput) ([
 		const query = `INSERT INTO atlas_records (name, email) VALUES ($1, $2)
 			RETURNING id, name, email, created_at, updated_at`
 		var record records.Record
-		err = tx.QueryRow(ctx, query, input.Name, input.Email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
+		err := tx.QueryRow(ctx, query, input.Name, input.Email).Scan(&record.ID, &record.Name, &record.Email, &record.CreatedAt, &record.UpdatedAt)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -74,9 +93,6 @@ func (s *Store) BulkCreate(ctx context.Context, inputs []records.RecordInput) ([
 			return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 		}
 		created = append(created, record)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("%w: %v", records.ErrUnavailable, err)
 	}
 	return created, nil
 }
