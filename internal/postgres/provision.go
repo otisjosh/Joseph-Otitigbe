@@ -37,6 +37,13 @@ func ValidateRoleName(role string) error {
 	return nil
 }
 
+func ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole string) error {
+	if bootstrapRole == migrationRole || bootstrapRole == runtimeRole || migrationRole == runtimeRole {
+		return errors.New("bootstrap, migration, and runtime roles must be different")
+	}
+	return nil
+}
+
 // Provision creates the role model and, for upgrades, transfers ownership of
 // existing application objects. It never resets an existing role password.
 func Provision(ctx context.Context, pool *pgxpool.Pool, options ProvisionOptions) error {
@@ -54,6 +61,9 @@ func Provision(ctx context.Context, pool *pgxpool.Pool, options ProvisionOptions
 	if strings.TrimSpace(options.DatabaseName) == "" {
 		return errors.New("database name is required")
 	}
+	if err := ValidateDistinctRoles(options.BootstrapRole, options.MigrationRole, options.RuntimeRole); err != nil {
+		return err
+	}
 
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -61,12 +71,18 @@ func Provision(ctx context.Context, pool *pgxpool.Pool, options ProvisionOptions
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
-	var currentUser string
-	if err := tx.QueryRow(ctx, `SELECT current_user`).Scan(&currentUser); err != nil {
-		return fmt.Errorf("inspect provisioning role: %w", err)
+	var currentUser, currentDatabase string
+	if err := tx.QueryRow(ctx, `SELECT current_user, current_database()`).Scan(&currentUser, &currentDatabase); err != nil {
+		return fmt.Errorf("inspect provisioning identity: %w", err)
 	}
 	if currentUser != options.BootstrapRole {
 		return fmt.Errorf("provisioning must run as %q, not %q", options.BootstrapRole, currentUser)
+	}
+	if currentDatabase != options.DatabaseName {
+		return fmt.Errorf("provisioning database %q does not match %q", currentDatabase, options.DatabaseName)
+	}
+	if err := setProvisionTimeouts(ctx, tx); err != nil {
+		return err
 	}
 
 	if options.Mode == ProvisionFresh {
@@ -92,6 +108,9 @@ func Provision(ctx context.Context, pool *pgxpool.Pool, options ProvisionOptions
 		if err := transferApplicationOwnership(ctx, tx, options.MigrationRole); err != nil {
 			return err
 		}
+	}
+	if err := cleanupMigrationMemberships(ctx, tx, options.MigrationRole, options.BootstrapRole); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit provisioning transaction: %w", err)
@@ -180,11 +199,8 @@ func transferApplicationOwnership(ctx context.Context, tx pgx.Tx, targetRole str
 	if !canCreate {
 		return fmt.Errorf("target role %q cannot create objects in public", targetRole)
 	}
-	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
-		return fmt.Errorf("set ownership lock timeout: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '60s'`); err != nil {
-		return fmt.Errorf("set ownership statement timeout: %w", err)
+	if err := setProvisionTimeouts(ctx, tx); err != nil {
+		return err
 	}
 
 	tables, err := relationOwners(ctx, tx, "public", "r", applicationTableNames())
@@ -192,6 +208,9 @@ func transferApplicationOwnership(ctx context.Context, tx pgx.Tx, targetRole str
 		return err
 	}
 	if err := transferRelations(ctx, tx, "TABLE", tables, targetRole); err != nil {
+		return err
+	}
+	if err := verifyRelationOwnership(ctx, tx, "public", "r", tables, targetRole); err != nil {
 		return err
 	}
 	sequences, err := applicationSequences(ctx, tx, "public", applicationTableNames())
@@ -204,6 +223,32 @@ func transferApplicationOwnership(ctx context.Context, tx pgx.Tx, targetRole str
 	}
 	if err := transferRelations(ctx, tx, "SEQUENCE", sequenceOwners, targetRole); err != nil {
 		return err
+	}
+	if err := verifyRelationOwnership(ctx, tx, "public", "S", sequenceOwners, targetRole); err != nil {
+		return err
+	}
+	return nil
+}
+
+func verifyRelationOwnership(ctx context.Context, queryer schemaQueryer, schemaName, kind string, relations []relationOwner, targetRole string) error {
+	if len(relations) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(relations))
+	for _, relation := range relations {
+		names = append(names, relation.name)
+	}
+	owners, err := relationOwners(ctx, queryer, schemaName, kind, names)
+	if err != nil {
+		return err
+	}
+	if len(owners) != len(relations) {
+		return fmt.Errorf("ownership verification found %d of %d relations", len(owners), len(relations))
+	}
+	for _, relation := range owners {
+		if relation.owner != targetRole {
+			return fmt.Errorf("relation %s is owned by %s, want %s", relation.name, relation.owner, targetRole)
+		}
 	}
 	return nil
 }
@@ -235,6 +280,82 @@ func relationOwners(ctx context.Context, queryer schemaQueryer, schemaName, kind
 	return owners, nil
 }
 
+func setProvisionTimeouts(ctx context.Context, tx pgx.Tx) error {
+	for _, statement := range []string{
+		`SET LOCAL lock_timeout = '5s'`,
+		`SET LOCAL statement_timeout = '60s'`,
+		`SET LOCAL idle_in_transaction_session_timeout = '90s'`,
+	} {
+		if _, err := tx.Exec(ctx, statement); err != nil {
+			return fmt.Errorf("set provisioning timeout: %w", err)
+		}
+	}
+	return nil
+}
+
+func cleanupMigrationMemberships(ctx context.Context, tx pgx.Tx, migrationRole, bootstrapRole string) error {
+	rows, err := tx.Query(ctx, `SELECT member.rolname
+		FROM pg_auth_members m
+		JOIN pg_roles member ON member.oid = m.member
+		JOIN pg_roles target ON target.oid = m.roleid
+		WHERE target.rolname = $1
+		ORDER BY member.rolname`, migrationRole)
+	if err != nil {
+		return fmt.Errorf("inspect members of migration role: %w", err)
+	}
+	var members []string
+	for rows.Next() {
+		var member string
+		if err := rows.Scan(&member); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan member of migration role: %w", err)
+		}
+		if member != bootstrapRole {
+			members = append(members, member)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("inspect members of migration role: %w", err)
+	}
+	rows.Close()
+	for _, member := range members {
+		if _, err := tx.Exec(ctx, `REVOKE `+quoteIdentifier(migrationRole)+` FROM `+quoteIdentifier(member)); err != nil {
+			return fmt.Errorf("revoke migration role from %q: %w", member, err)
+		}
+	}
+
+	rows, err = tx.Query(ctx, `SELECT target.rolname
+		FROM pg_auth_members m
+		JOIN pg_roles member ON member.oid = m.member
+		JOIN pg_roles target ON target.oid = m.roleid
+		WHERE member.rolname = $1
+		ORDER BY target.rolname`, migrationRole)
+	if err != nil {
+		return fmt.Errorf("inspect migration role memberships: %w", err)
+	}
+	var targets []string
+	for rows.Next() {
+		var target string
+		if err := rows.Scan(&target); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan migration role membership: %w", err)
+		}
+		targets = append(targets, target)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("inspect migration role memberships: %w", err)
+	}
+	rows.Close()
+	for _, target := range targets {
+		if _, err := tx.Exec(ctx, `REVOKE `+quoteIdentifier(target)+` FROM `+quoteIdentifier(migrationRole)); err != nil {
+			return fmt.Errorf("revoke migration membership in %q: %w", target, err)
+		}
+	}
+	return nil
+}
+
 func transferRelations(ctx context.Context, tx pgx.Tx, kind string, relations []relationOwner, targetRole string) error {
 	if len(relations) == 0 {
 		return nil
@@ -247,7 +368,15 @@ func transferRelations(ctx context.Context, tx pgx.Tx, kind string, relations []
 		byOwner[relation.owner] = append(byOwner[relation.owner], relation.name)
 	}
 	for owner, names := range byOwner {
-		if err := verifyOwnershipAuthority(ctx, tx, owner, targetRole); err != nil {
+		if err := verifyOwnershipAuthority(ctx, tx, owner); err != nil {
+			return err
+		}
+		usageGranted, err := grantTemporarySchemaUsage(ctx, tx, owner)
+		if err != nil {
+			return err
+		}
+		membership, err := grantTemporarySetMembership(ctx, tx, owner, targetRole)
+		if err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `SET LOCAL ROLE `+quoteIdentifier(owner)); err != nil {
@@ -261,34 +390,132 @@ func transferRelations(ctx context.Context, tx pgx.Tx, kind string, relations []
 		if _, err := tx.Exec(ctx, `RESET ROLE`); err != nil {
 			return fmt.Errorf("restore provisioning role: %w", err)
 		}
+		if err := membership.restore(ctx, tx); err != nil {
+			return err
+		}
+		if usageGranted {
+			if _, err := tx.Exec(ctx, `REVOKE USAGE ON SCHEMA public FROM `+quoteIdentifier(owner)); err != nil {
+				return fmt.Errorf("revoke temporary schema USAGE from %q: %w", owner, err)
+			}
+		}
 	}
 	return nil
 }
 
-func verifyOwnershipAuthority(ctx context.Context, tx pgx.Tx, owner, target string) error {
+func grantTemporarySchemaUsage(ctx context.Context, tx pgx.Tx, role string) (bool, error) {
+	var allowed bool
+	if err := tx.QueryRow(ctx, `SELECT has_schema_privilege($1, 'public', 'USAGE')`, role).Scan(&allowed); err != nil {
+		return false, fmt.Errorf("inspect schema USAGE for %q: %w", role, err)
+	}
+	if allowed {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `GRANT USAGE ON SCHEMA public TO `+quoteIdentifier(role)); err != nil {
+		return false, fmt.Errorf("grant temporary schema USAGE to %q: %w", role, err)
+	}
+	return true, nil
+}
+
+func verifyOwnershipAuthority(ctx context.Context, tx pgx.Tx, owner string) error {
 	var currentUser string
 	if err := tx.QueryRow(ctx, `SELECT current_user`).Scan(&currentUser); err != nil {
 		return fmt.Errorf("inspect current provisioning role: %w", err)
 	}
-	if currentUser != owner {
-		allowed, err := roleCanSet(ctx, tx, currentUser, owner)
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			return fmt.Errorf("role %q cannot assume current owner %q", currentUser, owner)
-		}
+	if currentUser == owner {
+		return nil
 	}
-	if owner != target {
-		allowed, err := roleCanSet(ctx, tx, owner, target)
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			return fmt.Errorf("owner %q cannot assume target owner %q", owner, target)
-		}
+	allowed, err := roleCanSet(ctx, tx, currentUser, owner)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return fmt.Errorf("role %q cannot assume current owner %q", currentUser, owner)
 	}
 	return nil
+}
+
+type temporaryMembership struct {
+	member  string
+	role    string
+	granted bool
+	existed bool
+	admin   bool
+	inherit bool
+}
+
+func grantTemporarySetMembership(ctx context.Context, tx pgx.Tx, member, role string) (temporaryMembership, error) {
+	change := temporaryMembership{member: member, role: role}
+	if member == role {
+		return change, nil
+	}
+	var admin, inherit, set bool
+	err := tx.QueryRow(ctx, `SELECT m.admin_option, m.inherit_option, m.set_option
+		FROM pg_auth_members m
+		JOIN pg_roles member ON member.oid = m.member
+		JOIN pg_roles target ON target.oid = m.roleid
+		WHERE member.rolname = $1 AND target.rolname = $2`, member, role).Scan(&admin, &inherit, &set)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, err := tx.Exec(ctx, `GRANT `+quoteIdentifier(role)+` TO `+quoteIdentifier(member)+` WITH ADMIN FALSE, INHERIT FALSE, SET TRUE`); err != nil {
+			return change, fmt.Errorf("grant temporary membership of %q to %q: %w", role, member, err)
+		}
+		change.granted = true
+		return change, nil
+	}
+	if err != nil {
+		return change, fmt.Errorf("inspect membership of %q in %q: %w", member, role, err)
+	}
+	if set {
+		return change, nil
+	}
+	// Grant a separate temporary membership when the existing membership was
+	// granted by another role. PostgreSQL 16 allows this even when the
+	// existing membership has ADMIN option that the current role cannot
+	// re-grant to its own grantor.
+	if _, err := tx.Exec(ctx, `GRANT `+quoteIdentifier(role)+` TO `+quoteIdentifier(member)+` WITH ADMIN FALSE, INHERIT FALSE, SET TRUE`); err != nil {
+		return change, fmt.Errorf("enable temporary SET for %q in %q: %w", member, role, err)
+	}
+	change.granted = true
+	change.existed = true
+	change.admin = admin
+	change.inherit = inherit
+	return change, nil
+}
+
+func (change temporaryMembership) restore(ctx context.Context, tx pgx.Tx) error {
+	if !change.granted {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `REVOKE `+quoteIdentifier(change.role)+` FROM `+quoteIdentifier(change.member)); err != nil {
+		return fmt.Errorf("revoke temporary membership of %q from %q: %w", change.role, change.member, err)
+	}
+	var remaining int
+	if err := tx.QueryRow(ctx, `SELECT count(*)
+		FROM pg_auth_members m
+		JOIN pg_roles member ON member.oid = m.member
+		JOIN pg_roles target ON target.oid = m.roleid
+		WHERE member.rolname = $1 AND target.rolname = $2`, change.member, change.role).Scan(&remaining); err != nil {
+		return fmt.Errorf("inspect restored membership of %q in %q: %w", change.member, change.role, err)
+	}
+	if !change.existed {
+		if remaining != 0 {
+			return fmt.Errorf("temporary membership of %q in %q remains after revoke", change.member, change.role)
+		}
+		return nil
+	}
+	if remaining != 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `GRANT `+quoteIdentifier(change.role)+` TO `+quoteIdentifier(change.member)+` WITH ADMIN `+sqlBool(change.admin)+`, INHERIT `+sqlBool(change.inherit)+`, SET FALSE`); err != nil {
+		return fmt.Errorf("restore membership options for %q in %q: %w", change.member, change.role, err)
+	}
+	return nil
+}
+
+func sqlBool(value bool) string {
+	if value {
+		return "TRUE"
+	}
+	return "FALSE"
 }
 
 func roleCanSet(ctx context.Context, queryer schemaQueryer, role, target string) (bool, error) {

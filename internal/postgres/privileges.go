@@ -354,6 +354,30 @@ func verifyMigrationPrivileges(ctx context.Context, queryer schemaQueryer, optio
 	if inherit {
 		return fmt.Errorf("%w: migration role has INHERIT enabled", ErrMigrationPrivilegesInsufficient)
 	}
+	rows, err := queryer.Query(ctx, `SELECT target.rolname
+		FROM pg_auth_members m
+		JOIN pg_roles member ON member.oid = m.member
+		JOIN pg_roles target ON target.oid = m.roleid
+		WHERE member.rolname = current_user
+		ORDER BY target.rolname`)
+	if err != nil {
+		return fmt.Errorf("inspect migration role memberships: %w", err)
+	}
+	defer rows.Close()
+	var memberships []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return fmt.Errorf("scan migration role membership: %w", err)
+		}
+		memberships = append(memberships, name)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("inspect migration role memberships: %w", err)
+	}
+	if len(memberships) != 0 {
+		return fmt.Errorf("%w: migration role has memberships in %s", ErrMigrationPrivilegesInsufficient, strings.Join(memberships, ", "))
+	}
 	if err := requirePrivilege(ctx, queryer, `SELECT has_database_privilege(current_user, current_database(), 'CONNECT')`, true, ErrMigrationPrivilegesInsufficient, "database CONNECT"); err != nil {
 		return err
 	}

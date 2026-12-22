@@ -25,9 +25,10 @@ Use separate settings for each connection. `migrate` never falls back to
 | `DATABASE_URL` | the HTTP server, `atlas provision-key`, and `atlas db-check` |
 
 The role names are configured with `ATLAS_BOOTSTRAP_ROLE`,
-`ATLAS_MIGRATION_ROLE`, and `ATLAS_RUNTIME_ROLE`. `ATLAS_DATABASE_NAME` must
-match the database in each URL. Passwords can be supplied by the URL or by
-`PGPASSWORD`; never commit a populated URL or environment file.
+`ATLAS_MIGRATION_ROLE`, and `ATLAS_RUNTIME_ROLE`. They must be three different
+role names. `ATLAS_DATABASE_NAME` must match the database in each URL.
+Passwords can be supplied by the URL or by `PGPASSWORD`; never commit a
+populated URL or environment file.
 
 ## Fresh installation
 
@@ -66,7 +67,9 @@ go run ./cmd/atlas db-check
 
 `provision` creates missing roles, sets role attributes, removes direct and
 PUBLIC database/schema privileges that are broader than the role model, and
-transfers ownership. It never resets an existing role password.
+transfers ownership. It never resets an existing role password. It also removes
+unexpected migration-role memberships, except the bootstrap creator membership
+required to administer the role on PostgreSQL versions that create it.
 
 ### Ownership transfer procedure
 
@@ -90,11 +93,19 @@ operator can use the same ordering.
    role; the migration role receives schema `CREATE`, not schema ownership.
 
 2. The bootstrap role must be able to `SET ROLE` to each current owner, or be a
-   superuser. The current owner must be able to `SET ROLE` to the migration
-   role, or be a superuser. This is PostgreSQL's requirement for
-   `ALTER ... OWNER TO`.
+   superuser. If it cannot, provisioning fails before committing and the
+   transaction rolls back all role, grant, and ownership changes.
 
-3. For each current owner, assume that owner and transfer every object it owns:
+3. For each current owner, provisioning temporarily enables the membership
+   needed for PostgreSQL's `ALTER ... OWNER TO` requirement:
+
+   ```sql
+   GRANT <migration_role> TO <current_owner>
+     WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+   GRANT USAGE ON SCHEMA public TO <current_owner>; -- only when missing
+   ```
+
+   It then assumes the current owner and transfers every object it owns:
 
    ```sql
    SET LOCAL ROLE <current_owner>;
@@ -104,7 +115,16 @@ operator can use the same ordering.
    ```
 
    The bootstrap role must not become the final owner. It may temporarily
-   assume an existing owner to execute the transfer.
+   assume an existing owner to execute the transfer. After the transfer,
+   provisioning revokes the temporary membership and temporary schema `USAGE`,
+   preserving any membership that existed before provisioning. It verifies that
+   every application table and sequence is finally owned by the migration role.
+
+   PostgreSQL records the creating role as an `ADMIN` member of a new role. A
+   non-superuser bootstrap cannot remove a creator membership whose grantor is
+   recorded as the bootstrap superuser. Provisioning removes its `SET` access
+   and all temporary memberships, but strict zero-membership provisioning
+   requires a superuser bootstrap or a platform-managed role setup.
 
 4. Apply the privilege order explicitly:
 

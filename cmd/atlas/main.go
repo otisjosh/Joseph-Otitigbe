@@ -170,6 +170,10 @@ func openRuntimeDatabase(ctx context.Context, databaseURL string) (*postgres.Key
 		pool.Close()
 		return nil, nil, nil, err
 	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
 	if err := postgres.VerifyRuntimePrivileges(ctx, pool, postgres.RuntimePrivilegeOptions{
 		Role:          runtimeRole,
 		Database:      databaseName,
@@ -224,8 +228,15 @@ func migrateDatabase(args []string) error {
 	if err != nil {
 		return err
 	}
+	bootstrapRole, err := loadRoleSetting(os.Getenv, "ATLAS_BOOTSTRAP_ROLE", "atlas")
+	if err != nil {
+		return err
+	}
 	databaseName, err := loadDatabaseName(os.Getenv)
 	if err != nil {
+		return err
+	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
 		return err
 	}
 
@@ -291,6 +302,9 @@ func dbCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	pool, err := postgres.Open(ctx, databaseURL)
@@ -343,6 +357,9 @@ func provisionDatabase(args []string) error {
 	}
 	databaseName, err := loadDatabaseName(os.Getenv)
 	if err != nil {
+		return err
+	}
+	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

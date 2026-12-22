@@ -198,6 +198,488 @@ func TestProvisionFreshRejectsExistingTables(t *testing.T) {
 	}
 }
 
+func TestProvisionRejectsDuplicateRolesBeforeChanges(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, db.databaseURL)
+	if err != nil {
+		t.Fatalf("connect provisioning database: %v", err)
+	}
+	defer pool.Close()
+
+	cases := []struct {
+		name      string
+		migration string
+		runtime   string
+	}{
+		{name: "bootstrap_equals_migration", migration: db.adminRole, runtime: db.runtime},
+		{name: "bootstrap_equals_runtime", migration: db.migration, runtime: db.adminRole},
+		{name: "migration_equals_runtime", migration: db.migration, runtime: db.migration},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Provision(ctx, pool, ProvisionOptions{
+				Mode:              ProvisionFresh,
+				BootstrapRole:     db.adminRole,
+				MigrationRole:     tc.migration,
+				RuntimeRole:       tc.runtime,
+				MigrationPassword: db.migPass,
+				RuntimePassword:   db.runPass,
+				DatabaseName:      db.databaseName,
+			})
+			if err == nil || !strings.Contains(err.Error(), "must be different") {
+				t.Fatalf("Provision() error = %v, want distinct-role error", err)
+			}
+		})
+	}
+	var created int
+	if err := db.adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_roles WHERE rolname = ANY($1)`, []string{db.migration, db.runtime}).Scan(&created); err != nil {
+		t.Fatalf("inspect roles after duplicate rejection: %v", err)
+	}
+	if created != 0 {
+		t.Fatalf("duplicate-role rejection created %d roles", created)
+	}
+}
+
+func TestProvisionRejectsMismatchedDatabaseBeforeChanges(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	testPool, err := pgxpool.New(ctx, db.databaseURL)
+	if err != nil {
+		t.Fatalf("connect per-test database: %v", err)
+	}
+	defer testPool.Close()
+	runtimePool, err := pgxpool.New(ctx, db.runtimeURL())
+	if err != nil {
+		t.Fatalf("connect runtime database: %v", err)
+	}
+	defer runtimePool.Close()
+	if _, err := runtimePool.Exec(ctx, `INSERT INTO atlas_records (name, email) VALUES ('identity', 'identity@example.test')`); err != nil {
+		t.Fatalf("insert identity record: %v", err)
+	}
+	var ownerBefore string
+	if err := testPool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname = 'atlas_records'`).Scan(&ownerBefore); err != nil {
+		t.Fatalf("inspect owner before mismatch: %v", err)
+	}
+	var insertBefore bool
+	if err := testPool.QueryRow(ctx, `SELECT has_table_privilege($1, 'public.atlas_records', 'INSERT')`, db.runtime).Scan(&insertBefore); err != nil {
+		t.Fatalf("inspect runtime INSERT before mismatch: %v", err)
+	}
+
+	err = Provision(ctx, testPool, ProvisionOptions{
+		Mode:              ProvisionUpgrade,
+		BootstrapRole:     db.adminRole,
+		MigrationRole:     db.migration,
+		RuntimeRole:       db.runtime,
+		MigrationPassword: db.migPass,
+		RuntimePassword:   db.runPass,
+		DatabaseName:      db.databaseName + "_wrong",
+	})
+	if err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("Provision() error = %v, want database identity error", err)
+	}
+
+	var ownerAfter string
+	if err := testPool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname = 'atlas_records'`).Scan(&ownerAfter); err != nil {
+		t.Fatalf("inspect owner after mismatch: %v", err)
+	}
+	if ownerAfter != ownerBefore || ownerAfter != db.migration {
+		t.Fatalf("owner changed from %q to %q after mismatch", ownerBefore, ownerAfter)
+	}
+	var records int
+	if err := testPool.QueryRow(ctx, `SELECT count(*) FROM atlas_records`).Scan(&records); err != nil {
+		t.Fatalf("count records after mismatch: %v", err)
+	}
+	if records != 1 {
+		t.Fatalf("record count after mismatch = %d, want 1", records)
+	}
+	var insertAfter bool
+	if err := testPool.QueryRow(ctx, `SELECT has_table_privilege($1, 'public.atlas_records', 'INSERT')`, db.runtime).Scan(&insertAfter); err != nil {
+		t.Fatalf("inspect runtime INSERT after mismatch: %v", err)
+	}
+	if insertAfter != insertBefore {
+		t.Fatalf("runtime INSERT changed from %t to %t after mismatch", insertBefore, insertAfter)
+	}
+	db.verifyRuntime(t)
+}
+
+func TestMigrationRoleMembershipIsRejected(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	migrationPool, err := pgxpool.New(ctx, db.migrationURL())
+	if err != nil {
+		t.Fatalf("connect migration database: %v", err)
+	}
+	defer migrationPool.Close()
+	options := MigrationPrivilegeOptions{Role: db.migration, Database: db.databaseName}
+	if err := VerifyMigrationPrivileges(ctx, migrationPool, options); err != nil {
+		t.Fatalf("VerifyMigrationPrivileges() before membership error = %v", err)
+	}
+	if _, err := db.adminPool.Exec(ctx, `GRANT `+quoteIdentifier(db.adminRole)+` TO `+quoteIdentifier(db.migration)+` WITH ADMIN FALSE, INHERIT FALSE, SET TRUE`); err != nil {
+		t.Fatalf("grant migration membership: %v", err)
+	}
+	err = VerifyMigrationPrivileges(ctx, migrationPool, options)
+	if !errors.Is(err, ErrMigrationPrivilegesInsufficient) {
+		t.Fatalf("migration membership error = %v, want ErrMigrationPrivilegesInsufficient", err)
+	}
+	var canSet bool
+	if err := migrationPool.QueryRow(ctx, `SELECT pg_has_role(current_user, $1, 'SET')`, db.adminRole).Scan(&canSet); err != nil {
+		t.Fatalf("inspect migration SET capability: %v", err)
+	}
+	if !canSet {
+		t.Fatal("migration role cannot SET ROLE to bootstrap despite membership")
+	}
+	if _, err := db.adminPool.Exec(ctx, `REVOKE `+quoteIdentifier(db.adminRole)+` FROM `+quoteIdentifier(db.migration)); err != nil {
+		t.Fatalf("revoke migration membership: %v", err)
+	}
+	if err := VerifyMigrationPrivileges(ctx, migrationPool, options); err != nil {
+		t.Fatalf("VerifyMigrationPrivileges() after membership revoke error = %v", err)
+	}
+}
+
+func TestProvisionCleansUnexpectedMigrationMembership(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := db.adminPool.Exec(ctx, `GRANT `+quoteIdentifier(db.adminRole)+` TO `+quoteIdentifier(db.migration)+` WITH ADMIN FALSE, INHERIT FALSE, SET TRUE`); err != nil {
+		t.Fatalf("grant unexpected migration membership: %v", err)
+	}
+	db.provision(t, ProvisionUpgrade, db.migPass, db.runPass)
+	var memberships int
+	if err := db.adminPool.QueryRow(ctx, `SELECT count(*)
+FROM pg_auth_members m
+JOIN pg_roles member ON member.oid = m.member
+WHERE member.rolname = $1`, db.migration).Scan(&memberships); err != nil {
+		t.Fatalf("inspect cleaned migration memberships: %v", err)
+	}
+	if memberships != 0 {
+		t.Fatalf("provisioning left %d migration membership(s)", memberships)
+	}
+	migrationPool, err := pgxpool.New(ctx, db.migrationURL())
+	if err != nil {
+		t.Fatalf("connect migration database after cleanup: %v", err)
+	}
+	defer migrationPool.Close()
+	if err := VerifyMigrationPrivileges(ctx, migrationPool, MigrationPrivilegeOptions{Role: db.migration, Database: db.databaseName}); err != nil {
+		t.Fatalf("VerifyMigrationPrivileges() after cleanup error = %v", err)
+	}
+}
+
+func TestProvisionUpgradeUsesTemporaryMembershipForLegacyOwner(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	testPool, err := pgxpool.New(ctx, db.databaseURL)
+	if err != nil {
+		t.Fatalf("connect per-test database: %v", err)
+	}
+	defer testPool.Close()
+	legacy := "atlas_legacy_" + randomSuffix(t)
+	if _, err := db.adminPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(legacy)+` LOGIN`); err != nil {
+		t.Fatalf("create legacy owner: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		_, _ = db.adminPool.Exec(cleanupCtx, `DROP ROLE IF EXISTS `+quoteIdentifier(legacy))
+	})
+	if _, err := testPool.Exec(ctx, `ALTER TABLE public.atlas_records OWNER TO `+quoteIdentifier(legacy)); err != nil {
+		t.Fatalf("assign legacy table ownership: %v", err)
+	}
+	rows, err := testPool.Query(ctx, `SELECT c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind = 'S' AND c.relname LIKE 'atlas\_%' ESCAPE '\'`)
+	if err != nil {
+		t.Fatalf("list application sequences: %v", err)
+	}
+	var sequences []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatalf("scan application sequence: %v", err)
+		}
+		sequences = append(sequences, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("list application sequences: %v", err)
+	}
+	rows.Close()
+
+	db.provision(t, ProvisionUpgrade, db.migPass, db.runPass)
+	var tableOwner string
+	if err := testPool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname = 'atlas_records'`).Scan(&tableOwner); err != nil {
+		t.Fatalf("inspect final table owner: %v", err)
+	}
+	if tableOwner != db.migration {
+		t.Fatalf("final table owner = %q, want %q", tableOwner, db.migration)
+	}
+	for _, name := range sequences {
+		var owner string
+		if err := testPool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind = 'S' AND c.relname = $1`, name).Scan(&owner); err != nil {
+			t.Fatalf("inspect final sequence owner %q: %v", name, err)
+		}
+		if owner != db.migration {
+			t.Fatalf("final sequence %q owner = %q, want %q", name, owner, db.migration)
+		}
+	}
+	var memberships int
+	if err := db.adminPool.QueryRow(ctx, `SELECT count(*)
+FROM pg_auth_members m
+JOIN pg_roles member ON member.oid = m.member
+JOIN pg_roles target ON target.oid = m.roleid
+WHERE member.rolname = $1 AND target.rolname = $2`, legacy, db.migration).Scan(&memberships); err != nil {
+		t.Fatalf("inspect temporary membership cleanup: %v", err)
+	}
+	if memberships != 0 {
+		t.Fatalf("legacy owner retains %d membership(s) in migration role", memberships)
+	}
+	db.migrate(t)
+	db.verifyRuntime(t)
+}
+
+func TestProvisionUpgradeWithNonSuperuserBootstrap(t *testing.T) {
+	adminURL := os.Getenv("ATLAS_TEST_ADMIN_DATABASE_URL")
+	if adminURL == "" {
+		adminURL = os.Getenv("DATABASE_URL")
+	}
+	if adminURL == "" {
+		t.Skip("DATABASE_URL is not set; PostgreSQL privilege integration test skipped")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	adminPool, err := pgxpool.New(ctx, adminURL)
+	if err != nil {
+		t.Fatalf("connect non-superuser test admin database: %v", err)
+	}
+	suffix := randomSuffix(t)
+	databaseName := "atlas_ns_" + suffix
+	bootstrapRole := "atlas_ns_boot_" + suffix
+	migrationRole := "atlas_ns_mig_" + suffix
+	runtimeRole := "atlas_ns_run_" + suffix
+	bootstrapPassword := randomPassword(t)
+	migrationPassword := randomPassword(t)
+	runtimePassword := randomPassword(t)
+	if _, err := adminPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(bootstrapRole)+` LOGIN PASSWORD `+quoteLiteral(bootstrapPassword)+
+		` CREATEROLE NOSUPERUSER NOCREATEDB NOBYPASSRLS NOINHERIT`); err != nil {
+		adminPool.Close()
+		t.Skipf("non-superuser role creation unavailable: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `CREATE DATABASE `+quoteIdentifier(databaseName)+` OWNER `+quoteIdentifier(bootstrapRole)); err != nil {
+		_, _ = adminPool.Exec(ctx, `DROP ROLE IF EXISTS `+quoteIdentifier(bootstrapRole))
+		adminPool.Close()
+		t.Skipf("non-superuser database creation unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cleanupCancel()
+		_, _ = adminPool.Exec(cleanupCtx, `DROP DATABASE IF EXISTS `+quoteIdentifier(databaseName)+` WITH (FORCE)`)
+		for _, role := range []string{migrationRole, runtimeRole, bootstrapRole} {
+			_, _ = adminPool.Exec(cleanupCtx, `DROP ROLE IF EXISTS `+quoteIdentifier(role))
+		}
+		adminPool.Close()
+	})
+
+	bootstrapURL := replaceUserPassword(t, replaceDatabaseURL(t, adminURL, databaseName), bootstrapRole, bootstrapPassword)
+	bootstrapPool, err := pgxpool.New(ctx, bootstrapURL)
+	if err != nil {
+		t.Fatalf("connect non-superuser bootstrap database: %v", err)
+	}
+	defer bootstrapPool.Close()
+	if _, err := bootstrapPool.Exec(ctx, `CREATE TABLE public.atlas_records (
+id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+name text NOT NULL
+)`); err != nil {
+		t.Fatalf("create non-superuser-owned table: %v", err)
+	}
+	if _, err := bootstrapPool.Exec(ctx, `INSERT INTO public.atlas_records (name) VALUES ('bootstrap-owned')`); err != nil {
+		t.Fatalf("insert non-superuser-owned data: %v", err)
+	}
+	if err := Provision(ctx, bootstrapPool, ProvisionOptions{
+		Mode:              ProvisionUpgrade,
+		BootstrapRole:     bootstrapRole,
+		MigrationRole:     migrationRole,
+		RuntimeRole:       runtimeRole,
+		MigrationPassword: migrationPassword,
+		RuntimePassword:   runtimePassword,
+		DatabaseName:      databaseName,
+	}); err != nil {
+		t.Fatalf("non-superuser Provision() error = %v", err)
+	}
+
+	var tableOwner string
+	if err := bootstrapPool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname = 'atlas_records'`).Scan(&tableOwner); err != nil {
+		t.Fatalf("inspect non-superuser table owner: %v", err)
+	}
+	if tableOwner != migrationRole {
+		t.Fatalf("non-superuser table owner = %q, want %q", tableOwner, migrationRole)
+	}
+	var sequenceOwner string
+	if err := bootstrapPool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relkind = 'S' AND c.relname = 'atlas_records_id_seq'`).Scan(&sequenceOwner); err != nil {
+		t.Fatalf("inspect non-superuser sequence owner: %v", err)
+	}
+	if sequenceOwner != migrationRole {
+		t.Fatalf("non-superuser sequence owner = %q, want %q", sequenceOwner, migrationRole)
+	}
+	var canSet bool
+	if err := bootstrapPool.QueryRow(ctx, `SELECT pg_has_role($1, $2, 'SET')`, bootstrapRole, migrationRole).Scan(&canSet); err != nil {
+		t.Fatalf("inspect bootstrap SET membership: %v", err)
+	}
+	if canSet {
+		t.Fatal("bootstrap retained SET access to the migration role")
+	}
+
+	migrationURL := replaceUserPassword(t, replaceDatabaseURL(t, adminURL, databaseName), migrationRole, migrationPassword)
+	migrationPool, err := pgxpool.New(ctx, migrationURL)
+	if err != nil {
+		t.Fatalf("connect non-superuser migration database: %v", err)
+	}
+	defer migrationPool.Close()
+	if err := VerifyMigrationPrivileges(ctx, migrationPool, MigrationPrivilegeOptions{Role: migrationRole, Database: databaseName}); err != nil {
+		t.Fatalf("VerifyMigrationPrivileges() after non-superuser provisioning error = %v", err)
+	}
+	var records int
+	if err := migrationPool.QueryRow(ctx, `SELECT count(*) FROM public.atlas_records`).Scan(&records); err != nil {
+		t.Fatalf("count non-superuser data as migration role: %v", err)
+	}
+	if records != 1 {
+		t.Fatalf("non-superuser record count = %d, want 1", records)
+	}
+}
+
+func TestProvisionFailsSafelyWhenBootstrapCannotAssumeLegacyOwner(t *testing.T) {
+	adminURL := os.Getenv("ATLAS_TEST_ADMIN_DATABASE_URL")
+	if adminURL == "" {
+		adminURL = os.Getenv("DATABASE_URL")
+	}
+	if adminURL == "" {
+		t.Skip("DATABASE_URL is not set; PostgreSQL privilege integration test skipped")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	adminPool, err := pgxpool.New(ctx, adminURL)
+	if err != nil {
+		t.Fatalf("connect safe-failure test admin database: %v", err)
+	}
+	suffix := randomSuffix(t)
+	databaseName := "atlas_safe_" + suffix
+	bootstrapRole := "atlas_safe_boot_" + suffix
+	legacyRole := "atlas_safe_legacy_" + suffix
+	migrationRole := "atlas_safe_mig_" + suffix
+	runtimeRole := "atlas_safe_run_" + suffix
+	bootstrapPassword := randomPassword(t)
+	migrationPassword := randomPassword(t)
+	runtimePassword := randomPassword(t)
+	if _, err := adminPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(bootstrapRole)+` LOGIN PASSWORD `+quoteLiteral(bootstrapPassword)+
+		` CREATEROLE NOSUPERUSER NOCREATEDB NOBYPASSRLS NOINHERIT`); err != nil {
+		adminPool.Close()
+		t.Skipf("safe-failure bootstrap role creation unavailable: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `CREATE ROLE `+quoteIdentifier(legacyRole)+` LOGIN`); err != nil {
+		adminPool.Close()
+		t.Skipf("safe-failure legacy role creation unavailable: %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, `CREATE DATABASE `+quoteIdentifier(databaseName)+` OWNER `+quoteIdentifier(bootstrapRole)); err != nil {
+		adminPool.Close()
+		t.Skipf("safe-failure database creation unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cleanupCancel()
+		_, _ = adminPool.Exec(cleanupCtx, `DROP DATABASE IF EXISTS `+quoteIdentifier(databaseName)+` WITH (FORCE)`)
+		for _, role := range []string{migrationRole, runtimeRole, legacyRole, bootstrapRole} {
+			_, _ = adminPool.Exec(cleanupCtx, `DROP ROLE IF EXISTS `+quoteIdentifier(role))
+		}
+		adminPool.Close()
+	})
+
+	databaseAdminURL := replaceDatabaseURL(t, adminURL, databaseName)
+	databasePool, err := pgxpool.New(ctx, databaseAdminURL)
+	if err != nil {
+		t.Fatalf("connect safe-failure test database: %v", err)
+	}
+	defer databasePool.Close()
+	if _, err := databasePool.Exec(ctx, `CREATE TABLE public.atlas_records (id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name text NOT NULL)`); err != nil {
+		t.Fatalf("create safe-failure table: %v", err)
+	}
+	if _, err := databasePool.Exec(ctx, `ALTER TABLE public.atlas_records OWNER TO `+quoteIdentifier(legacyRole)); err != nil {
+		t.Fatalf("assign safe-failure table owner: %v", err)
+	}
+	if _, err := databasePool.Exec(ctx, `INSERT INTO public.atlas_records (name) VALUES ('preserved')`); err != nil {
+		t.Fatalf("insert safe-failure data: %v", err)
+	}
+
+	bootstrapURL := replaceUserPassword(t, databaseAdminURL, bootstrapRole, bootstrapPassword)
+	bootstrapPool, err := pgxpool.New(ctx, bootstrapURL)
+	if err != nil {
+		t.Fatalf("connect safe-failure bootstrap database: %v", err)
+	}
+	defer bootstrapPool.Close()
+	err = Provision(ctx, bootstrapPool, ProvisionOptions{
+		Mode:              ProvisionUpgrade,
+		BootstrapRole:     bootstrapRole,
+		MigrationRole:     migrationRole,
+		RuntimeRole:       runtimeRole,
+		MigrationPassword: migrationPassword,
+		RuntimePassword:   runtimePassword,
+		DatabaseName:      databaseName,
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot assume current owner") {
+		t.Fatalf("Provision() error = %v, want safe ownership-authority error", err)
+	}
+	var owner string
+	if err := databasePool.QueryRow(ctx, `SELECT pg_get_userbyid(c.relowner)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname = 'atlas_records'`).Scan(&owner); err != nil {
+		t.Fatalf("inspect owner after safe failure: %v", err)
+	}
+	if owner != legacyRole {
+		t.Fatalf("owner changed to %q after failed provisioning, want %q", owner, legacyRole)
+	}
+	var records int
+	if err := databasePool.QueryRow(ctx, `SELECT count(*) FROM public.atlas_records`).Scan(&records); err != nil {
+		t.Fatalf("count data after safe failure: %v", err)
+	}
+	if records != 1 {
+		t.Fatalf("record count after safe failure = %d, want 1", records)
+	}
+	var created int
+	if err := adminPool.QueryRow(ctx, `SELECT count(*) FROM pg_roles WHERE rolname = ANY($1)`, []string{migrationRole, runtimeRole}).Scan(&created); err != nil {
+		t.Fatalf("inspect roles after safe failure: %v", err)
+	}
+	if created != 0 {
+		t.Fatalf("safe failure created %d roles", created)
+	}
+}
+
 func TestProvisionUpgradeTransfersOwnershipWithoutDataLoss(t *testing.T) {
 	db := newProvisionTestDatabase(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
