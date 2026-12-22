@@ -197,6 +197,35 @@ or assume the migration role. These are covered by integration tests in
 `internal/postgres/privileges_integration_test.go` and
 `cmd/atlas/schema_integration_test.go`.
 
+### PUBLIC privilege impact on Atlas application objects
+
+`ReconcileRuntimePrivileges` runs during `atlas migrate` and applies the runtime
+ACL matrix to existing Atlas application tables and sequences. Before applying
+the intended grants, it explicitly revokes all privileges granted through
+`PUBLIC` on each Atlas application table and each discovered application
+sequence. This affects shared databases:
+
+- **Atlas application tables:** `PUBLIC` privileges are revoked from every Atlas
+  application table. An unrelated database role that previously relied on a
+  custom `PUBLIC` grant to read or modify those tables loses that access.
+- **Atlas application sequences:** `PUBLIC` privileges are also revoked from
+  every Atlas application sequence. Unrelated roles relying on `PUBLIC`
+  sequence privileges lose that access.
+- **Direct grants:** Explicit privileges granted directly to unrelated roles
+  are not intentionally revoked by this reconciliation. They remain in place
+  unless a separate operation changes them.
+- **Deployment impact:** Operators must inspect existing `PUBLIC` grants on
+  Atlas application tables and sequences and identify every external
+  application, reporting tool, or database role that depends on them before
+  running provisioning against an existing shared database. Move required
+  access to explicit grants before migration, or adjust the deployment, because
+  the reconciliation will remove the `PUBLIC` path.
+
+This object-level revocation is separate from the database and schema changes:
+`PUBLIC` database `TEMPORARY` and `CREATE` remain revoked, `PUBLIC` schema
+`CREATE` remains revoked, and `PUBLIC` schema `USAGE` remains available.
+`atlas_migrator` and `atlas_runtime` keep their explicit schema `USAGE` grants.
+
 ## Troubleshooting
 
 - `migration_privileges_invalid`: the migration URL is not connected as the

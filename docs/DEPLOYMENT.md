@@ -199,6 +199,8 @@ docker compose run --rm migrate
 
 The provision service is idempotent in upgrade mode and preserves existing role passwords. It transfers application table and sequence ownership to the migration role; the database and `public` schema remain owned by the bootstrap role. Provisioning revokes database `TEMPORARY` and `CREATE` from `PUBLIC` and revokes only schema `CREATE` from `PUBLIC`, preserving `PUBLIC` schema `USAGE` for unrelated roles. Revoking database `TEMPORARY` affects every user of the same database, so shared-database deployments require an explicit impact assessment before provisioning.
 
+> **Shared-database ACL warning:** Before provisioning an existing database, review existing `PUBLIC` grants on Atlas application tables and sequences, the `public` schema, and the database. `atlas migrate` reconciles the runtime ACL matrix and revokes `PUBLIC` privileges on Atlas application tables and sequences. External applications, reporting tools, or database roles that rely on those grants lose access unless the required privileges are moved to explicit grants before migration.
+
 Atlas is forward-only. If the database schema is newer than the application binary, startup fails safely instead of running with an unknown schema. Roll back the application image only when it supports the current schema; otherwise restore a compatible database. A database restore must be followed by `atlas migrate` and a probe check before routing traffic.
 
 ## Stop and restart safely
