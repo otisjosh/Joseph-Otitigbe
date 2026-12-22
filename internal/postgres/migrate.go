@@ -74,6 +74,11 @@ type SchemaState struct {
 	AppliedVersions []int64
 }
 
+type schemaQueryer interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
 type MigrationOptions struct {
 	LockTimeout      time.Duration
 	StatementTimeout time.Duration
@@ -152,19 +157,6 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, options MigrationOptions) 
 		return result, fmt.Errorf("ping database before migrations: %w", err)
 	}
 
-	state, err := InspectSchema(ctx, pool)
-	switch {
-	case err == nil:
-		result.FromVersion = state.CurrentVersion
-		if state.CurrentVersion > LatestSchemaVersion {
-			return result, fmt.Errorf("%w: database version %d is above migration version %d", ErrSchemaTooNew, state.CurrentVersion, LatestSchemaVersion)
-		}
-	case errors.Is(err, ErrSchemaNotInitialized):
-		result.FromVersion = 0
-	default:
-		return result, err
-	}
-
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return result, fmt.Errorf("begin migration transaction: %w", err)
@@ -177,11 +169,25 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, options MigrationOptions) 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(731246801)`); err != nil {
 		return result, fmt.Errorf("lock migrations: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS atlas_schema_migrations (
-		version bigint PRIMARY KEY,
-		applied_at timestamptz NOT NULL DEFAULT now()
-	)`); err != nil {
-		return result, fmt.Errorf("create migration tracking table: %w", err)
+	// Re-read the ledger under the advisory lock so concurrent migrators cannot
+	// present a stale or partially applied history.
+	state, err := inspectSchema(ctx, tx)
+	switch {
+	case err == nil:
+		result.FromVersion = state.CurrentVersion
+	case errors.Is(err, ErrSchemaNotInitialized):
+		if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS atlas_schema_migrations (
+			version bigint PRIMARY KEY,
+			applied_at timestamptz NOT NULL DEFAULT now()
+		)`); err != nil {
+			return result, fmt.Errorf("create migration tracking table: %w", err)
+		}
+		state = SchemaState{AppliedVersions: make([]int64, 0)}
+	default:
+		return result, err
+	}
+	if err := validateMigrationHistory(state); err != nil {
+		return result, err
 	}
 
 	for _, migration := range migrations {
@@ -245,15 +251,19 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func InspectSchema(ctx context.Context, pool *pgxpool.Pool) (SchemaState, error) {
+	return inspectSchema(ctx, pool)
+}
+
+func inspectSchema(ctx context.Context, queryer schemaQueryer) (SchemaState, error) {
 	var exists bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('atlas_schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
+	if err := queryer.QueryRow(ctx, `SELECT to_regclass('atlas_schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
 		return SchemaState{}, fmt.Errorf("inspect schema migration table: %w", err)
 	}
 	if !exists {
 		return SchemaState{}, ErrSchemaNotInitialized
 	}
 
-	rows, err := pool.Query(ctx, `SELECT version FROM atlas_schema_migrations ORDER BY version`)
+	rows, err := queryer.Query(ctx, `SELECT version FROM atlas_schema_migrations ORDER BY version`)
 	if err != nil {
 		return SchemaState{}, fmt.Errorf("read schema migrations: %w", err)
 	}
@@ -276,6 +286,33 @@ func InspectSchema(ctx context.Context, pool *pgxpool.Pool) (SchemaState, error)
 	return SchemaState{CurrentVersion: applied[len(applied)-1], AppliedVersions: applied}, nil
 }
 
+func validateMigrationHistory(state SchemaState) error {
+	if state.CurrentVersion > LatestSchemaVersion {
+		return fmt.Errorf("%w: database version %d is above migration version %d", ErrSchemaTooNew, state.CurrentVersion, LatestSchemaVersion)
+	}
+
+	known := make(map[int64]struct{}, len(migrations))
+	for _, migration := range migrations {
+		known[migration.version] = struct{}{}
+	}
+	applied := make(map[int64]struct{}, len(state.AppliedVersions))
+	for _, version := range state.AppliedVersions {
+		if _, ok := known[version]; !ok {
+			return fmt.Errorf("%w: version %d", ErrSchemaUnknown, version)
+		}
+		applied[version] = struct{}{}
+	}
+	for _, migration := range migrations {
+		if migration.version > state.CurrentVersion {
+			continue
+		}
+		if _, ok := applied[migration.version]; !ok {
+			return fmt.Errorf("%w: missing migration version %d", ErrSchemaIncomplete, migration.version)
+		}
+	}
+	return nil
+}
+
 func VerifySchema(ctx context.Context, pool *pgxpool.Pool) error {
 	return VerifySchemaCompatibility(ctx, pool, CurrentSchemaCompatibility)
 }
@@ -294,29 +331,7 @@ func VerifySchemaCompatibility(ctx context.Context, pool *pgxpool.Pool, compatib
 	if state.CurrentVersion > compatibility.Maximum {
 		return fmt.Errorf("%w: database version %d is above maximum %d", ErrSchemaTooNew, state.CurrentVersion, compatibility.Maximum)
 	}
-
-	known := make(map[int64]struct{}, len(migrations))
-	for _, migration := range migrations {
-		known[migration.version] = struct{}{}
-	}
-	applied := make(map[int64]struct{}, len(state.AppliedVersions))
-	for _, version := range state.AppliedVersions {
-		applied[version] = struct{}{}
-	}
-	for _, migration := range migrations {
-		if migration.version > state.CurrentVersion {
-			continue
-		}
-		if _, ok := applied[migration.version]; !ok {
-			return fmt.Errorf("%w: missing migration version %d", ErrSchemaIncomplete, migration.version)
-		}
-	}
-	for _, version := range state.AppliedVersions {
-		if _, ok := known[version]; !ok {
-			return fmt.Errorf("%w: version %d", ErrSchemaUnknown, version)
-		}
-	}
-	return nil
+	return validateMigrationHistory(state)
 }
 
 func IsSchemaCompatibilityError(err error) bool {

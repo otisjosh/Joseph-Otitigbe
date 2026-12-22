@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -90,6 +91,39 @@ func applyMigrationsThrough(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("commit pre-upgrade migrations: %v", err)
+	}
+}
+
+func migrationLedgerVersions(t *testing.T, ctx context.Context, pool *pgxpool.Pool) []int64 {
+	t.Helper()
+	rows, err := pool.Query(ctx, `SELECT version FROM atlas_schema_migrations ORDER BY version`)
+	if err != nil {
+		t.Fatalf("read migration ledger: %v", err)
+	}
+	defer rows.Close()
+
+	versions := make([]int64, 0, len(migrations))
+	for rows.Next() {
+		var version int64
+		if err := rows.Scan(&version); err != nil {
+			t.Fatalf("scan migration ledger: %v", err)
+		}
+		versions = append(versions, version)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read migration ledger: %v", err)
+	}
+	return versions
+}
+
+func assertMigrationSQLNotApplied(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var exists bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('atlas_idempotency_keys') IS NOT NULL`).Scan(&exists); err != nil {
+		t.Fatalf("inspect migration 15 table: %v", err)
+	}
+	if exists {
+		t.Fatal("migration 15 table exists after rejected preflight")
 	}
 }
 
@@ -184,6 +218,100 @@ func TestMigrateUpgradesExistingDatabaseAndPreservesData(t *testing.T) {
 	}
 }
 
+func TestMigrateAcceptsOlderContiguousHistory(t *testing.T) {
+	pool := migrationTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	applyMigrationsThrough(t, ctx, pool, LatestSchemaVersion-2)
+	result, err := Migrate(ctx, pool, DefaultMigrationOptions())
+	if err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	if result.FromVersion != LatestSchemaVersion-2 || result.ToVersion != LatestSchemaVersion {
+		t.Fatalf("migration versions = %d -> %d, want %d -> %d", result.FromVersion, result.ToVersion, LatestSchemaVersion-2, LatestSchemaVersion)
+	}
+	if !slices.Equal(result.AppliedVersions, []int64{LatestSchemaVersion - 1, LatestSchemaVersion}) {
+		t.Fatalf("applied versions = %v, want [%d %d]", result.AppliedVersions, LatestSchemaVersion-1, LatestSchemaVersion)
+	}
+	if err := VerifySchema(ctx, pool); err != nil {
+		t.Fatalf("VerifySchema() error = %v", err)
+	}
+}
+
+func TestMigrateRejectsMissingHistoricalVersionBeforeApplying(t *testing.T) {
+	pool := migrationTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	applyMigrationsThrough(t, ctx, pool, LatestSchemaVersion-1)
+	missing := LatestSchemaVersion - 2
+	if _, err := pool.Exec(ctx, `DELETE FROM atlas_schema_migrations WHERE version = $1`, missing); err != nil {
+		t.Fatalf("delete migration version %d: %v", missing, err)
+	}
+	before := migrationLedgerVersions(t, ctx, pool)
+
+	if _, err := Migrate(ctx, pool, DefaultMigrationOptions()); !errors.Is(err, ErrSchemaIncomplete) {
+		t.Fatalf("Migrate() error = %v, want ErrSchemaIncomplete", err)
+	}
+	if after := migrationLedgerVersions(t, ctx, pool); !slices.Equal(before, after) {
+		t.Fatalf("migration ledger changed after rejected preflight: before %v, after %v", before, after)
+	}
+	assertMigrationSQLNotApplied(t, ctx, pool)
+}
+
+func TestMigrateRejectsUnknownHistoricalVersionBeforeApplying(t *testing.T) {
+	pool := migrationTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	applyMigrationsThrough(t, ctx, pool, LatestSchemaVersion-1)
+	if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES (0)`); err != nil {
+		t.Fatalf("insert unknown migration version: %v", err)
+	}
+	before := migrationLedgerVersions(t, ctx, pool)
+
+	if _, err := Migrate(ctx, pool, DefaultMigrationOptions()); !errors.Is(err, ErrSchemaUnknown) {
+		t.Fatalf("Migrate() error = %v, want ErrSchemaUnknown", err)
+	}
+	if after := migrationLedgerVersions(t, ctx, pool); !slices.Equal(before, after) {
+		t.Fatalf("migration ledger changed after rejected preflight: before %v, after %v", before, after)
+	}
+	assertMigrationSQLNotApplied(t, ctx, pool)
+}
+
+func TestMigratePreflightFailureLeavesSchemaAndLedgerUnchanged(t *testing.T) {
+	pool := migrationTestPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	applyMigrationsThrough(t, ctx, pool, LatestSchemaVersion-1)
+	if _, err := pool.Exec(ctx, `DELETE FROM atlas_schema_migrations WHERE version = $1`, LatestSchemaVersion-2); err != nil {
+		t.Fatalf("delete historical migration version: %v", err)
+	}
+	before := migrationLedgerVersions(t, ctx, pool)
+	beforeSchema, err := InspectSchema(ctx, pool)
+	if err != nil {
+		t.Fatalf("InspectSchema() before rejected preflight: %v", err)
+	}
+
+	if _, err := Migrate(ctx, pool, DefaultMigrationOptions()); !errors.Is(err, ErrSchemaIncomplete) {
+		t.Fatalf("Migrate() error = %v, want ErrSchemaIncomplete", err)
+	}
+	after := migrationLedgerVersions(t, ctx, pool)
+	if !slices.Equal(before, after) {
+		t.Fatalf("migration ledger changed after rejected preflight: before %v, after %v", before, after)
+	}
+	afterSchema, err := InspectSchema(ctx, pool)
+	if err != nil {
+		t.Fatalf("InspectSchema() after rejected preflight: %v", err)
+	}
+	if beforeSchema.CurrentVersion != afterSchema.CurrentVersion || !slices.Equal(beforeSchema.AppliedVersions, afterSchema.AppliedVersions) {
+		t.Fatalf("schema state changed after rejected preflight: before %+v, after %+v", beforeSchema, afterSchema)
+	}
+	assertMigrationSQLNotApplied(t, ctx, pool)
+}
+
 func TestMigrateRejectsNewerSchema(t *testing.T) {
 	pool := migrationTestPool(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -230,6 +358,13 @@ func TestMigrateSerializesConcurrentRuns(t *testing.T) {
 	}
 	if err := VerifySchema(ctx, pool); err != nil {
 		t.Fatalf("VerifySchema() after concurrent migrations error = %v", err)
+	}
+	expected := make([]int64, 0, len(migrations))
+	for _, migration := range migrations {
+		expected = append(expected, migration.version)
+	}
+	if ledger := migrationLedgerVersions(t, ctx, pool); !slices.Equal(ledger, expected) {
+		t.Fatalf("concurrent migration ledger = %v, want %v", ledger, expected)
 	}
 }
 
