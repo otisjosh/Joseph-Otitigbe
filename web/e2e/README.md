@@ -35,13 +35,16 @@ docker compose -p atlas-e2e-local exec -T postgres \
   < web/e2e/fixtures/replay-delivery.sql
 ```
 
-Run the browser suite:
+Run the browser suite. The optional secret sink lets the CI leak scan and JUnit sanitizer cover API keys and webhook secrets generated during the run:
 
 ```sh
 cd web
 npm ci
+umask 077
+: > /tmp/atlas-e2e-generated-secrets
 ATLAS_E2E_BASE_URL=http://127.0.0.1:18080 \
 ATLAS_E2E_ADMIN_KEY_FILE=/tmp/atlas-e2e-admin-key \
+ATLAS_E2E_SECRET_FILE=/tmp/atlas-e2e-generated-secrets \
 ATLAS_E2E_RUN_ID="local-$(date +%s)" \
 npx playwright test
 ```
@@ -50,7 +53,7 @@ Clean up:
 
 ```sh
 docker compose -p atlas-e2e-local down --volumes --remove-orphans
-rm -f /tmp/atlas-e2e-admin-key
+rm -f /tmp/atlas-e2e-admin-key /tmp/atlas-e2e-generated-secrets
 ```
 
 ## Security rules
@@ -59,5 +62,6 @@ rm -f /tmp/atlas-e2e-admin-key
 - Playwright screenshots, traces, and video are disabled. The CI reporter writes JUnit XML only.
 - Test helpers never include authorization headers, request bodies, response bodies, or one-time secrets in failure messages.
 - API keys and webhook secrets are asserted through length/prefix/boolean checks, not printed values.
+- CI records the administrator key and every test-generated API key or webhook signing secret in a mode-600 file outside the repository, then scans container logs and Playwright output for those exact values before uploading the sanitized JUnit artifact.
 - Tests use unique names and emails. Cleanup runs after each test where practical, and CI removes the disposable Compose volume.
 - Do not point these tests at production data or production credentials.

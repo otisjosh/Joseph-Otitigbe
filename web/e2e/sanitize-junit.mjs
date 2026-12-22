@@ -1,15 +1,20 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
-const [file, keyFile] = process.argv.slice(2);
+const [file, ...secretFiles] = process.argv.slice(2);
 if (!file || !existsSync(file)) {
   process.exit(0);
 }
 
 let text = readFileSync(file, 'utf8');
-if (keyFile && existsSync(keyFile)) {
-  const adminKey = readFileSync(keyFile, 'utf8').trim();
-  if (adminKey) {
-    text = text.split(adminKey).join('[REDACTED_ADMIN_KEY]');
+for (const secretFile of secretFiles) {
+  if (!secretFile || !existsSync(secretFile)) {
+    continue;
+  }
+  for (const line of readFileSync(secretFile, 'utf8').split(/\r?\n/)) {
+    const secret = line.trim();
+    if (secret.length >= 20) {
+      text = text.split(secret).join('[REDACTED_CREDENTIAL]');
+    }
   }
 }
 

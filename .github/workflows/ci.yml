@@ -144,32 +144,41 @@ jobs:
           ADMIN_KEY="$(jq -r '.api_key' "$RUNNER_TEMP/atlas-admin.json")"
           echo "::add-mask::$ADMIN_KEY"
           printf '%s' "$ADMIN_KEY" > "$RUNNER_TEMP/atlas-admin-key"
+          : > "$RUNNER_TEMP/atlas-generated-secrets"
           rm -f "$RUNNER_TEMP/atlas-admin.json"
       - name: Run browser E2E tests
         env:
           ATLAS_E2E_BASE_URL: http://127.0.0.1:18080
           ATLAS_E2E_ADMIN_KEY_FILE: ${{ runner.temp }}/atlas-admin-key
+          ATLAS_E2E_SECRET_FILE: ${{ runner.temp }}/atlas-generated-secrets
           ATLAS_E2E_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         working-directory: web
         run: npx playwright test
       - name: Sanitize E2E JUnit output
         if: always()
-        run: node web/e2e/sanitize-junit.mjs web/test-results/e2e-junit.xml "$RUNNER_TEMP/atlas-admin-key"
+        run: node web/e2e/sanitize-junit.mjs web/test-results/e2e-junit.xml "$RUNNER_TEMP/atlas-admin-key" "$RUNNER_TEMP/atlas-generated-secrets"
       - name: Check E2E outputs for leaked credentials
         id: secret-check
         if: always()
         run: |
-          KEY_FILE="$RUNNER_TEMP/atlas-admin-key"
-          if [ ! -f "$KEY_FILE" ]; then
-            exit 0
+          SECRET_PATTERNS="$RUNNER_TEMP/atlas-e2e-secret-patterns"
+          : > "$SECRET_PATTERNS"
+          for secret_file in "$RUNNER_TEMP/atlas-admin-key" "$RUNNER_TEMP/atlas-generated-secrets"; do
+            if [ -s "$secret_file" ]; then
+              grep -v '^[[:space:]]*$' "$secret_file" >> "$SECRET_PATTERNS" || true
+            fi
+          done
+          if [ ! -s "$SECRET_PATTERNS" ]; then
+            echo "No E2E credentials were recorded for leak checking"
+            exit 1
           fi
-          if docker compose logs --no-color atlas postgres 2>&1 | grep -Ff "$KEY_FILE" >/dev/null; then
-            echo "The disposable administrator key appeared in container logs"
+          if docker compose logs --no-color atlas postgres 2>&1 | grep -Ff "$SECRET_PATTERNS" >/dev/null; then
+            echo "An E2E credential appeared in container logs"
             exit 1
           fi
           for output_dir in web/test-results web/playwright-report web/blob-report; do
-            if [ -d "$output_dir" ] && grep -R -Ff "$KEY_FILE" "$output_dir" >/dev/null 2>&1; then
-              echo "The disposable administrator key appeared in $output_dir"
+            if [ -d "$output_dir" ] && grep -R -Ff "$SECRET_PATTERNS" "$output_dir" >/dev/null 2>&1; then
+              echo "An E2E credential appeared in $output_dir"
               exit 1
             fi
           done

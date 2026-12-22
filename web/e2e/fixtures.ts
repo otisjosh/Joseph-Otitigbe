@@ -1,5 +1,5 @@
 import { expect, test as base, type Page } from '@playwright/test';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 export const baseURL = process.env.ATLAS_E2E_BASE_URL ?? 'http://127.0.0.1:18080';
 
@@ -27,6 +27,14 @@ function readAdminKey(): string {
     throw new Error('ATLAS_E2E_ADMIN_KEY_FILE does not contain a usable Atlas key');
   }
   return key;
+}
+
+export function recordGeneratedSecret(value: string): void {
+  const file = process.env.ATLAS_E2E_SECRET_FILE;
+  if (!file || value.length < 20) {
+    return;
+  }
+  appendFileSync(file, `${value}\n`, { encoding: 'utf8', mode: 0o600 });
 }
 
 export interface ApiRequestOptions {
@@ -105,6 +113,7 @@ export async function closeSecretDialog(page: Page, title: string): Promise<stri
   await expect(dialog).toBeVisible();
   const secret = await dialog.getByTestId('secret-value').textContent();
   const value = secret ?? '';
+  recordGeneratedSecret(value);
   expect(value.length).toBeGreaterThan(20);
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(dialog).toBeHidden();
