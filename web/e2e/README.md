@@ -62,6 +62,7 @@ rm -f /tmp/atlas-e2e-admin-key /tmp/atlas-e2e-generated-secrets
 - Playwright screenshots, traces, and video are disabled. The CI reporter writes JUnit XML only.
 - Test helpers never include authorization headers, request bodies, response bodies, or one-time secrets in failure messages.
 - API keys and webhook secrets are asserted through length/prefix/boolean checks, not printed values.
+- API helper responses automatically record any `api_key` or `secret` field, so credentials created through helpers such as `createRoleKey()` are covered without relying on the UI dialog path.
 - CI records the administrator key and every test-generated API key or webhook signing secret in a mode-600 file outside the repository, then scans container logs and Playwright output for those exact values before uploading the sanitized JUnit artifact.
 - Tests use unique names and emails. Cleanup runs after each test where practical, and CI removes the disposable Compose volume.
 - Do not point these tests at production data or production credentials.

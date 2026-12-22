@@ -37,6 +37,25 @@ export function recordGeneratedSecret(value: string): void {
   appendFileSync(file, `${value}\n`, { encoding: 'utf8', mode: 0o600 });
 }
 
+function recordGeneratedSecretsFromResponse(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      recordGeneratedSecretsFromResponse(item);
+    }
+    return;
+  }
+  if (value === null || typeof value !== 'object') {
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const field of ['api_key', 'secret']) {
+    const secret = record[field];
+    if (typeof secret === 'string') {
+      recordGeneratedSecret(secret);
+    }
+  }
+}
+
 export interface ApiRequestOptions {
   method?: string;
   body?: unknown;
@@ -81,6 +100,8 @@ export async function apiRequest<T = unknown>(
       data = undefined;
     }
   }
+
+  recordGeneratedSecretsFromResponse(data);
 
   return {
     status: response.status,

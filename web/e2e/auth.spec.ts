@@ -1,4 +1,4 @@
-import { adminRequest, expect, login, recordGeneratedSecret, test, uniqueName } from './fixtures';
+import { adminRequest, expect, login, test, uniqueName } from './fixtures';
 
 interface ProvisionedKey {
   id: number;
@@ -10,7 +10,6 @@ async function createRoleKey(adminKey: string, role: 'reader' | 'writer'): Promi
     method: 'POST',
     body: { name: uniqueName(`auth-${role}`), role },
   });
-  recordGeneratedSecret(result.data?.api_key ?? '');
   expect(result.status).toBe(201);
   expect(result.data.id).toBeGreaterThan(0);
   expect(result.data.api_key.startsWith('atlas_')).toBe(true);
