@@ -46,6 +46,7 @@ Important variables:
 | `ATLAS_ADMIN_DIR` | No | `web/dist` | Directory containing the built admin dashboard assets. The image and a source checkout use the default. |
 | `ATLAS_REQUIRE_HTTPS` | No | `false` | When `true`, redirect safe requests to HTTPS and reject insecure state-changing requests. |
 | `ATLAS_PUBLIC_URL` | When HTTPS is required | none | Public HTTPS origin used for redirects; it must not contain credentials, a path, a query, or a fragment. |
+| `ATLAS_TRUSTED_PROXY_CIDRS` | No | none | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-Proto` header is trusted. When empty, Atlas ignores forwarded protocol headers from every peer. |
 | `ATLAS_MAX_CONCURRENT_REQUESTS` | No | `256` | Bounded in-flight request limit. |
 | `ATLAS_RATE_LIMIT_PER_KEY` | No | `120` | Per-key fixed-window limit; `0` disables it. |
 | `ATLAS_RATE_LIMIT_PER_IP` | No | `600` | Per-source-address fixed-window limit; `0` disables it. |
@@ -89,7 +90,22 @@ curl -fsS http://127.0.0.1:8080/admin/ >/dev/null
 
 Sign in with an administrator API key. Credentials stay in memory by default; the optional "Remember for this tab only" setting uses per-tab `sessionStorage`, never `localStorage`. API-key and webhook secrets are shown once in a temporary dialog and are not written to query caches or browser storage. Use a dedicated, expiring administrator key and do not share a browser profile for operator access.
 
-The dashboard is a static SPA with a restrictive Content Security Policy. Atlas still authenticates every API request; the SPA does not create a server-side session or cookie. When deploying behind HTTPS, set `ATLAS_REQUIRE_HTTPS=true` and `ATLAS_PUBLIC_URL` to the public origin. Safe GET and HEAD requests are redirected; insecure state-changing requests are rejected. Ensure the reverse proxy forwards `X-Forwarded-Proto: https` so Atlas can recognize TLS-terminated requests.
+The dashboard is a static SPA with a restrictive Content Security Policy. Atlas still authenticates every API request; the SPA does not create a server-side session or cookie. When deploying behind HTTPS, set `ATLAS_REQUIRE_HTTPS=true` and `ATLAS_PUBLIC_URL` to the public origin. Safe GET and HEAD requests are redirected; insecure state-changing requests are rejected.
+
+Atlas trusts `X-Forwarded-Proto: https` only when the immediate peer is inside one of the CIDRs configured in `ATLAS_TRUSTED_PROXY_CIDRS`. Leave that variable empty when Atlas receives TLS directly or when forwarded headers are not used; forwarded protocol headers from every other peer are ignored. This is fail-closed: if the proxy is not configured, Atlas treats the request as plain HTTP and redirects or rejects it instead of accepting a spoofed header.
+
+The reverse proxy must be the only network path to Atlas, and the Atlas port must not be reachable directly by clients. The proxy must overwrite or strip every client-supplied forwarding header before adding its own values. In particular, overwrite `X-Forwarded-Proto` with the actual client scheme and remove client-supplied `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, and `X-Real-IP` values. For example, an nginx location can use:
+
+```nginx
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header Forwarded "";
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Port $server_port;
+proxy_set_header X-Real-IP $remote_addr;
+```
+
+Atlas currently reads only `X-Forwarded-Proto`; the other headers are overwritten to prevent a client-supplied value from confusing the proxy or a future upstream. Do not use `$proxy_add_x_forwarded_for` when the client can supply `X-Forwarded-For`.
 
 To serve a build from outside the image, mount the assets read-only and set `ATLAS_ADMIN_DIR` to that path. The container root filesystem remains read-only; no runtime writes are required.
 

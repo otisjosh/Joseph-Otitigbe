@@ -97,6 +97,31 @@ describe('AuthProvider and login', () => {
     expect(window.sessionStorage.getItem('atlas.admin.apiKey')).toBe('atlas_valid');
   });
 
+  it('clears cached data when restoring a stored session', async () => {
+    window.sessionStorage.setItem('atlas.admin.apiKey', 'atlas_stored');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(rolesResponse()));
+
+    function StatusHarness() {
+      const { status } = useAuth();
+      return <p>{status}</p>;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['records'], { records: [{ id: 1 }] });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AuthProvider>
+            <StatusHarness />
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('authenticated')).toBeInTheDocument();
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+  });
+
   it('clears a restored session token on logout', async () => {
     window.sessionStorage.setItem('atlas.admin.apiKey', 'atlas_stored');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(rolesResponse()));
@@ -108,6 +133,7 @@ describe('AuthProvider and login', () => {
     }
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(['records'], { records: [{ id: 1 }] });
     render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter>
@@ -120,5 +146,6 @@ describe('AuthProvider and login', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Log out' }));
     expect(window.sessionStorage.getItem('atlas.admin.apiKey')).toBeNull();
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
   });
 });

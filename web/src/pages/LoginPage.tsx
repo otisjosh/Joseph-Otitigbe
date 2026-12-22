@@ -22,6 +22,7 @@ export function LoginPage() {
     setBusy(true);
     try {
       await login(apiKey, remember);
+      setApiKey('');
       const from = (location.state as { from?: string } | null)?.from;
       navigate(from && from !== '/login' ? from : '/records', { replace: true });
     } catch (caught) {

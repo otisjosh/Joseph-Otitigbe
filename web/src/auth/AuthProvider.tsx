@@ -9,12 +9,8 @@ const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
-  const [initial] = useState(() => {
-    const stored = readSessionToken();
-    return { token: stored, status: stored === null ? 'anonymous' : 'loading' } as const;
-  });
-  const [status, setStatus] = useState<AuthStatus>(initial.status);
-  const [token, setToken] = useState<string | null>(initial.token);
+  const [token, setToken] = useState<string | null>(() => readSessionToken());
+  const [status, setStatus] = useState<AuthStatus>(token === null ? 'anonymous' : 'loading');
   const [roles, setRoles] = useState<Role[]>([]);
 
   const logout = useCallback(() => {
@@ -36,6 +32,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (cancelled) {
           return;
         }
+        queryClient.clear();
         setRoles(nextRoles);
         setStatus('authenticated');
       })

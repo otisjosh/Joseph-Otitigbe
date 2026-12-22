@@ -3,6 +3,7 @@ package security
 import (
 	"crypto/tls"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,7 @@ func TestLoadHTTPSConfig(t *testing.T) {
 		values  map[string]string
 		wantErr string
 		require bool
+		trusted int
 	}{
 		{name: "default disabled"},
 		{name: "explicitly disabled", values: map[string]string{"ATLAS_REQUIRE_HTTPS": "false"}},
@@ -25,6 +27,10 @@ func TestLoadHTTPSConfig(t *testing.T) {
 		{name: "URL with path", values: map[string]string{"ATLAS_REQUIRE_HTTPS": "true", "ATLAS_PUBLIC_URL": "https://atlas.example.test/admin"}, wantErr: "ATLAS_PUBLIC_URL must be an https origin without credentials, path, query, or fragment"},
 		{name: "URL with credentials", values: map[string]string{"ATLAS_REQUIRE_HTTPS": "true", "ATLAS_PUBLIC_URL": "https://user:pass@atlas.example.test"}, wantErr: "ATLAS_PUBLIC_URL must be an https origin without credentials, path, query, or fragment"},
 		{name: "valid", values: map[string]string{"ATLAS_REQUIRE_HTTPS": "true", "ATLAS_PUBLIC_URL": "https://atlas.example.test/"}, require: true},
+		{name: "invalid trusted proxy", values: map[string]string{"ATLAS_TRUSTED_PROXY_CIDRS": "not-a-network"}, wantErr: "ATLAS_TRUSTED_PROXY_CIDRS must be a comma-separated list of IP networks"},
+		{name: "empty trusted proxy entry", values: map[string]string{"ATLAS_TRUSTED_PROXY_CIDRS": "192.0.2.0/24,"}, wantErr: "ATLAS_TRUSTED_PROXY_CIDRS must not contain empty entries"},
+		{name: "trusted proxies with HTTPS disabled", values: map[string]string{"ATLAS_TRUSTED_PROXY_CIDRS": "192.0.2.0/24, 2001:db8::/32"}, trusted: 2},
+		{name: "trusted proxy with HTTPS enabled", values: map[string]string{"ATLAS_REQUIRE_HTTPS": "true", "ATLAS_PUBLIC_URL": "https://atlas.example.test", "ATLAS_TRUSTED_PROXY_CIDRS": "192.0.2.0/24"}, require: true, trusted: 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -44,12 +50,15 @@ func TestLoadHTTPSConfig(t *testing.T) {
 			if test.require && (config.PublicURL == nil || config.PublicURL.String() != "https://atlas.example.test") {
 				t.Fatalf("PublicURL = %v", config.PublicURL)
 			}
+			if len(config.TrustedProxies) != test.trusted {
+				t.Fatalf("TrustedProxies = %d, want %d", len(config.TrustedProxies), test.trusted)
+			}
 		})
 	}
 }
 
 func TestRequireHTTPSRedirectsSafeRequests(t *testing.T) {
-	handler := RequireHTTPS(HTTPSConfig{Require: true, PublicURL: mustURL(t, "https://atlas.example.test")}, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := RequireHTTPS(testHTTPSConfig(t), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("handler should not run for an insecure request")
 	}))
 
@@ -66,7 +75,7 @@ func TestRequireHTTPSRedirectsSafeRequests(t *testing.T) {
 }
 
 func TestRequireHTTPSRejectsUnsafeRequests(t *testing.T) {
-	handler := RequireHTTPS(HTTPSConfig{Require: true, PublicURL: mustURL(t, "https://atlas.example.test")}, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := RequireHTTPS(testHTTPSConfig(t), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("handler should not run for an insecure request")
 	}))
 
@@ -92,19 +101,20 @@ func TestRequireHTTPSRejectsUnsafeRequests(t *testing.T) {
 
 func TestRequireHTTPSSkipsSecureAndHealthRequests(t *testing.T) {
 	called := 0
-	handler := RequireHTTPS(HTTPSConfig{Require: true, PublicURL: mustURL(t, "https://atlas.example.test")}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := RequireHTTPS(testHTTPSConfig(t), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		called++
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
 	for _, test := range []struct {
-		name   string
-		target string
-		tls    bool
-		proto  string
+		name       string
+		target     string
+		tls        bool
+		proto      string
+		remoteAddr string
 	}{
 		{name: "TLS", target: "/records", tls: true},
-		{name: "forwarded proto", target: "/records", proto: "https"},
+		{name: "forwarded proto from trusted proxy", target: "/records", proto: "https", remoteAddr: "192.0.2.10:1234"},
 		{name: "health", target: "/healthz"},
 		{name: "readiness", target: "/readyz"},
 	} {
@@ -112,6 +122,9 @@ func TestRequireHTTPSSkipsSecureAndHealthRequests(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, test.target, nil)
 			if test.tls {
 				request.TLS = &tls.ConnectionState{}
+			}
+			if test.remoteAddr != "" {
+				request.RemoteAddr = test.remoteAddr
 			}
 			if test.proto != "" {
 				request.Header.Set("X-Forwarded-Proto", test.proto)
@@ -128,12 +141,29 @@ func TestRequireHTTPSSkipsSecureAndHealthRequests(t *testing.T) {
 	}
 }
 
+func TestRequireHTTPSIgnoresForwardedProtoFromUntrustedPeer(t *testing.T) {
+	handler := RequireHTTPS(testHTTPSConfig(t), http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("handler should not run for an insecure request")
+	}))
+
+	request := httptest.NewRequest(http.MethodGet, "/records", nil)
+	request.RemoteAddr = "198.51.100.10:1234"
+	request.Header.Set("X-Forwarded-Proto", "https")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusPermanentRedirect {
+		t.Fatalf("status = %d, want 308", response.Code)
+	}
+}
+
 func TestHeaders(t *testing.T) {
-	handler := Headers(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := Headers(testHTTPSConfig(t), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.RemoteAddr = "192.0.2.10:1234"
 	request.Header.Set("X-Forwarded-Proto", "https")
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -156,7 +186,7 @@ func TestHeaders(t *testing.T) {
 }
 
 func TestHeadersOmitsHSTSForPlainHTTP(t *testing.T) {
-	handler := Headers(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := Headers(HTTPSConfig{}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	response := httptest.NewRecorder()
@@ -164,6 +194,40 @@ func TestHeadersOmitsHSTSForPlainHTTP(t *testing.T) {
 	if got := response.Header().Get("Strict-Transport-Security"); got != "" {
 		t.Fatalf("HSTS = %q, want empty", got)
 	}
+}
+
+func TestHeadersIgnoresUntrustedForwardedProto(t *testing.T) {
+	handler := Headers(testHTTPSConfig(t), http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.RemoteAddr = "198.51.100.10:1234"
+	request.Header.Set("X-Forwarded-Proto", "https")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if got := response.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("HSTS = %q, want empty for an untrusted peer", got)
+	}
+}
+
+func testHTTPSConfig(t *testing.T) HTTPSConfig {
+	t.Helper()
+	return HTTPSConfig{
+		Require:        true,
+		PublicURL:      mustURL(t, "https://atlas.example.test"),
+		TrustedProxies: []*net.IPNet{mustNetwork(t, "192.0.2.0/24")},
+	}
+}
+
+func mustNetwork(t *testing.T, raw string) *net.IPNet {
+	t.Helper()
+	_, network, err := net.ParseCIDR(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return network
 }
 
 func mustURL(t *testing.T, raw string) *url.URL {

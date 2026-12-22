@@ -127,7 +127,7 @@ func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookSto
 	if limiter != nil {
 		handler = limiter.Middleware(handler)
 	}
-	return security.Headers(observability.RequestLogging(logger, handler))
+	return observability.RequestLogging(logger, handler)
 }
 
 func runServer() error {
@@ -168,7 +168,7 @@ func runServer() error {
 	logger := newJSONLogger(os.Stderr)
 	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
 	webhookStore := postgres.NewWebhookStore(closer)
-	handler := security.RequireHTTPS(httpsConfig, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor))
+	handler := security.Headers(httpsConfig, security.RequireHTTPS(httpsConfig, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor)))
 	server := newServer(addr, handler)
 	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
