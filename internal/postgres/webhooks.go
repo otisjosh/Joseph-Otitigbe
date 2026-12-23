@@ -241,11 +241,12 @@ func failPendingDeliveries(ctx context.Context, tx pgx.Tx, endpointID int64) err
 
 // CountDeliveryStatuses returns aggregate queue depth without endpoint,
 // delivery, event, or customer identifiers. It is used by the metrics poller.
+// Separate status predicates let the planner use the existing partial indexes
+// instead of scanning every retained succeeded and failed delivery.
 func (s *WebhookStore) CountDeliveryStatuses(ctx context.Context) (pending, delivering int64, err error) {
 	if err := s.pool.QueryRow(ctx, `SELECT
-		count(*) FILTER (WHERE status = 'pending'),
-		count(*) FILTER (WHERE status = 'delivering')
-		FROM atlas_webhook_deliveries`).Scan(&pending, &delivering); err != nil {
+		(SELECT count(*) FROM atlas_webhook_deliveries WHERE status = 'pending') AS pending,
+		(SELECT count(*) FROM atlas_webhook_deliveries WHERE status = 'delivering') AS delivering`).Scan(&pending, &delivering); err != nil {
 		return 0, 0, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
 	return pending, delivering, nil

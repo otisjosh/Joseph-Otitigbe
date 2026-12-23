@@ -103,18 +103,61 @@ persisted store operation succeeds. A successful HTTP response whose completion
 update loses its claim is not counted as a successful delivery. Retry counters
 count persisted retry outcomes, not every log line from a rejected endpoint.
 
-Queue depth uses one short aggregate query:
+Queue depth uses one short statement with two status-specific scalar
+subqueries:
 
 ```sql
-SELECT count(*) FILTER (WHERE status = 'pending'),
-       count(*) FILTER (WHERE status = 'delivering')
-FROM atlas_webhook_deliveries;
+SELECT
+  (SELECT count(*) FROM atlas_webhook_deliveries WHERE status = 'pending') AS pending,
+  (SELECT count(*) FROM atlas_webhook_deliveries WHERE status = 'delivering') AS delivering;
 ```
 
-The query runs on the bounded refresh interval, uses the existing runtime pool,
-and keeps the last successful values when a refresh fails. The default 30-second
-interval is intentionally conservative; do not set it below the operational need
-for queue visibility.
+Both counts are returned from one statement, so they share the same snapshot and
+cannot mix counts from different worker transitions. The query runs on the
+bounded refresh interval, uses the existing runtime pool, and keeps the last
+successful values when a refresh fails. The default 30-second interval is
+intentionally conservative; do not set it below the operational need for queue
+visibility.
+
+### Queue-depth query plan
+
+The two status predicates allow PostgreSQL to use the existing partial indexes
+from migrations 11 and 16:
+
+- `atlas_webhook_deliveries_due_idx` on `next_attempt_at WHERE status = 'pending'`
+- `atlas_webhook_deliveries_claim_expiry_idx` on `claimed_until WHERE status = 'delivering'`
+
+This is a measured comparison, not a production capacity guarantee. It was run
+against a disposable PostgreSQL 16.16 instance with 1,512,000 delivery rows:
+1,000,000 `succeeded`, 500,000 `failed`, 10,000 `pending`, and 2,000
+`delivering`. The table was 207 MB and its indexes were 275 MB; `VACUUM
+(ANALYZE)` had run before the samples.
+
+| Query | Measured plan | Execution time (three samples) | Representative shared buffers |
+| --- | --- | --- | --- |
+| Original unfiltered `count(*) FILTER` | Parallel Seq Scan over all 1.5M rows | 121.049 ms, 121.467 ms, 117.659 ms | `hit=9600 read=16920` (worker totals) |
+| Status-specific scalar subqueries | Index Only Scan on `due_idx`; Index Only Scan on `claim_expiry_idx` | 1.250 ms, 1.203 ms, 1.163 ms | `hit=14`, heap fetches 0 |
+
+The original query scanned the retained terminal rows even though only the small
+active queue was needed. The status-specific query visited 10,000 pending and
+2,000 delivering index entries. The planner's estimated cost was 40,120.22 for
+the original aggregate and 265.62 for the scalar-subquery form; those are planner
+estimates, while the execution times above are measured samples. A `WHERE status
+IN (...)` variant was also measured but still used a parallel sequential scan
+and was rejected. `UNION ALL` produced the same two index-only scans but returns
+two rows instead of one; the scalar-subquery form is simpler for the store API.
+
+The planner can choose a sequential scan if statistics or the visibility map
+make an index-only scan unattractive, and recently changed active rows can cause
+bounded heap fetches. Those fetches are limited to the partial indexes' active
+rows, not the retained history. No additional index or migration is required for
+this query. Do not add a full-table status index solely to optimize this
+collector; existing partial indexes already cover the two statuses and avoid
+increasing write amplification for the high-volume terminal history.
+
+Migration and rollback: none. This optimization changes only the query text; the
+schema remains at migration version 17. Reverting the application code restores
+the previous query without a database rollback.
 
 ### Maintenance command
 

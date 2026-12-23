@@ -255,6 +255,37 @@ func TestMetricsWebhookLifecycleAndQueue(t *testing.T) {
 	}
 }
 
+func TestMetricsQueueRefreshHandlesCanceledAndExpiredContexts(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "canceled", err: context.Canceled},
+		{name: "deadline exceeded", err: context.DeadlineExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			metrics := NewMetrics()
+			queue := &fakeQueueCounter{pending: 5, delivering: 3}
+			metrics.refreshWebhookQueue(context.Background(), queue, discardTestLogger())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			queue.pending = 0
+			queue.delivering = 0
+			queue.err = tc.err
+			metrics.refreshWebhookQueue(ctx, queue, discardTestLogger())
+
+			output := scrapeMetrics(t, metrics, "")
+			if !strings.Contains(output, `atlas_webhook_queue_deliveries{status="pending"} 5`) ||
+				!strings.Contains(output, `atlas_webhook_queue_deliveries{status="delivering"} 3`) ||
+				!strings.Contains(output, "atlas_webhook_queue_refresh_errors_total 1") {
+				t.Fatalf("queue metrics changed after a %s refresh failure\n%s", tc.name, output)
+			}
+		})
+	}
+}
+
 func TestLoadMetricsConfig(t *testing.T) {
 	tests := []struct {
 		name       string

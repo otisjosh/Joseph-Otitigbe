@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -438,5 +440,184 @@ func TestWebhookWorkerTimeoutLeavesRecoverableClaimEndToEnd(t *testing.T) {
 	}
 	if err := store.CompleteDelivery(ctx, recovered[0].ID, recovered[0].ClaimToken); err != nil {
 		t.Fatalf("CompleteDelivery(recovered) error = %v", err)
+	}
+}
+
+func TestWebhookStoreCountDeliveryStatusesWithLargeHistoricalDataset(t *testing.T) {
+	pool := isolatedPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	store := NewWebhookStore(pool)
+	endpoint, err := store.CreateEndpoint(ctx, webhooks.Endpoint{
+		Name:       "Large history",
+		URL:        "https://example.test/large-history",
+		EventTypes: []string{webhooks.EventRecordCreated},
+		Active:     true,
+	}, "test-secret")
+	if err != nil {
+		t.Fatalf("CreateEndpoint() error = %v", err)
+	}
+
+	const (
+		succeeded  = 50000
+		failed     = 25000
+		pending    = 11
+		delivering = 7
+	)
+	inserts := []struct {
+		query  string
+		status string
+		count  int
+	}{
+		{
+			query: `INSERT INTO atlas_webhook_deliveries
+				(endpoint_id, event_id, event_type, payload, status, attempts, next_attempt_at, last_error, created_at, updated_at, delivered_at)
+				SELECT $1, 'large-succeeded-' || g, 'record.created', '{}'::jsonb, 'succeeded', 1,
+					now() - interval '10 days', NULL, now() - interval '10 days', now() - interval '10 days', now() - interval '10 days'
+				FROM generate_series(1, $2) AS g`,
+			status: "succeeded",
+			count:  succeeded,
+		},
+		{
+			query: `INSERT INTO atlas_webhook_deliveries
+				(endpoint_id, event_id, event_type, payload, status, attempts, next_attempt_at, last_error, created_at, updated_at, delivered_at)
+				SELECT $1, 'large-failed-' || g, 'record.created', '{}'::jsonb, 'failed', 5,
+					now() - interval '20 days', 'permanent failure', now() - interval '20 days', now() - interval '20 days', NULL
+				FROM generate_series(1, $2) AS g`,
+			status: "failed",
+			count:  failed,
+		},
+		{
+			query: `INSERT INTO atlas_webhook_deliveries
+				(endpoint_id, event_id, event_type, payload, status, attempts, next_attempt_at, last_error, created_at, updated_at, delivered_at)
+				SELECT $1, 'large-pending-' || g, 'record.created', '{}'::jsonb, 'pending', 0,
+					now(), NULL, now(), now(), NULL
+				FROM generate_series(1, $2) AS g`,
+			status: "pending",
+			count:  pending,
+		},
+		{
+			query: `INSERT INTO atlas_webhook_deliveries
+				(endpoint_id, event_id, event_type, payload, status, attempts, next_attempt_at, last_error, created_at, updated_at, delivered_at, claimed_until)
+				SELECT $1, 'large-delivering-' || g, 'record.created', '{}'::jsonb, 'delivering', 1,
+					now(), NULL, now(), now(), NULL, now() + interval '5 minutes'
+				FROM generate_series(1, $2) AS g`,
+			status: "delivering",
+			count:  delivering,
+		},
+	}
+	for _, insert := range inserts {
+		if _, err := pool.Exec(ctx, insert.query, endpoint.ID, insert.count); err != nil {
+			t.Fatalf("insert %s deliveries: %v", insert.status, err)
+		}
+	}
+
+	gotPending, gotDelivering, err := store.CountDeliveryStatuses(ctx)
+	if err != nil {
+		t.Fatalf("CountDeliveryStatuses() error = %v", err)
+	}
+	if gotPending != pending || gotDelivering != delivering {
+		t.Fatalf("CountDeliveryStatuses() = %d/%d, want %d/%d", gotPending, gotDelivering, pending, delivering)
+	}
+}
+
+func TestWebhookStoreCountDeliveryStatusesConcurrentClaims(t *testing.T) {
+	pool := isolatedPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	store := NewWebhookStore(pool)
+	endpoint, err := store.CreateEndpoint(ctx, webhooks.Endpoint{
+		Name:       "Concurrent claims",
+		URL:        "https://example.test/concurrent-claims",
+		EventTypes: []string{webhooks.EventRecordCreated},
+		Active:     true,
+	}, "test-secret")
+	if err != nil {
+		t.Fatalf("CreateEndpoint() error = %v", err)
+	}
+
+	const total = 100
+	if _, err := pool.Exec(ctx, `INSERT INTO atlas_webhook_deliveries
+		(endpoint_id, event_id, event_type, payload, status, attempts, next_attempt_at, last_error, created_at, updated_at, delivered_at)
+		SELECT $1, 'concurrent-' || g, 'record.created', '{}'::jsonb, 'pending', 0,
+			now(), NULL, now(), now(), NULL
+		FROM generate_series(1, $2) AS g`, endpoint.ID, total); err != nil {
+		t.Fatalf("insert pending deliveries: %v", err)
+	}
+
+	const workers = 4
+	start := make(chan struct{})
+	done := make(chan struct{})
+	errCh := make(chan error, workers)
+	var workerGroup sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		workerGroup.Add(1)
+		go func() {
+			defer workerGroup.Done()
+			<-start
+			for {
+				jobs, err := store.ClaimDeliveries(ctx, 5, time.Minute)
+				if err != nil {
+					errCh <- fmt.Errorf("claim deliveries: %w", err)
+					return
+				}
+				if len(jobs) == 0 {
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		workerGroup.Wait()
+		close(done)
+	}()
+	close(start)
+
+	for {
+		select {
+		case <-done:
+			pending, delivering, err := store.CountDeliveryStatuses(ctx)
+			if err != nil {
+				t.Fatalf("CountDeliveryStatuses() after claims error = %v", err)
+			}
+			if pending != 0 || delivering != total {
+				t.Fatalf("final CountDeliveryStatuses() = %d/%d, want 0/%d", pending, delivering, total)
+			}
+			select {
+			case err := <-errCh:
+				t.Fatal(err)
+			default:
+				return
+			}
+		default:
+		}
+		pending, delivering, err := store.CountDeliveryStatuses(ctx)
+		if err != nil {
+			t.Fatalf("CountDeliveryStatuses() during claims error = %v", err)
+		}
+		if pending+delivering != total {
+			t.Fatalf("CountDeliveryStatuses() during claims = %d/%d, want active total %d", pending, delivering, total)
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestWebhookStoreCountDeliveryStatusesCanceledContext(t *testing.T) {
+	pool := isolatedPool(t)
+	store := NewWebhookStore(pool)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := store.CountDeliveryStatuses(ctx); err == nil {
+		t.Fatal("CountDeliveryStatuses() succeeded with a canceled context")
+	}
+}
+
+func TestWebhookStoreCountDeliveryStatusesExpiredContext(t *testing.T) {
+	pool := isolatedPool(t)
+	store := NewWebhookStore(pool)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, _, err := store.CountDeliveryStatuses(ctx); err == nil {
+		t.Fatal("CountDeliveryStatuses() succeeded with an expired context")
 	}
 }
