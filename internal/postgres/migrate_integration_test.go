@@ -120,15 +120,14 @@ func assertMigrationSQLNotApplied(t *testing.T, ctx context.Context, pool *pgxpo
 	t.Helper()
 	var exists bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM information_schema.columns
-		WHERE table_schema = current_schema()
-			AND table_name = 'atlas_webhook_deliveries'
-			AND column_name = 'claim_token'
+		SELECT 1 FROM pg_indexes
+		WHERE schemaname = current_schema()
+			AND indexname = 'atlas_webhook_deliveries_retention_succeeded_idx'
 	)`).Scan(&exists); err != nil {
-		t.Fatalf("inspect migration 16 column: %v", err)
+		t.Fatalf("inspect migration 17 index: %v", err)
 	}
 	if exists {
-		t.Fatal("migration 16 lease column exists after rejected preflight")
+		t.Fatal("migration 17 retention index exists after rejected preflight")
 	}
 }
 

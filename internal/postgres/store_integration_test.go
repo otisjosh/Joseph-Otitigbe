@@ -130,6 +130,17 @@ func TestMigrationsAreVersionedAndIdempotent(t *testing.T) {
 	if !hasIdempotencyExpiryIndex || !hasIdempotencyScopeIndex {
 		t.Fatalf("idempotency indexes present = expiry:%t scope:%t, want both true", hasIdempotencyExpiryIndex, hasIdempotencyScopeIndex)
 	}
+	var retentionIndexes int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname IN (
+			'atlas_webhook_deliveries_retention_succeeded_idx',
+			'atlas_webhook_deliveries_retention_failed_idx'
+		)`).Scan(&retentionIndexes); err != nil {
+		t.Fatalf("inspect webhook retention indexes: %v", err)
+	}
+	if retentionIndexes != 2 {
+		t.Fatalf("webhook retention index count = %d, want 2", retentionIndexes)
+	}
 }
 
 func TestRepositoryPersistsRetrievesAndEnforcesUniqueEmail(t *testing.T) {

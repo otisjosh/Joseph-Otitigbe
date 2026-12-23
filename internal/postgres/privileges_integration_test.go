@@ -25,8 +25,10 @@ type provisionTestDatabase struct {
 	migration    string
 	runtime      string
 	bootstrap    string
+	maintenance  string
 	migPass      string
 	runPass      string
+	maintPass    string
 }
 
 func newProvisionTestDatabase(t *testing.T) *provisionTestDatabase {
@@ -54,8 +56,10 @@ func newProvisionTestDatabase(t *testing.T) *provisionTestDatabase {
 	migrationRole := "atlas_mig_" + suffix
 	runtimeRole := "atlas_run_" + suffix
 	bootstrapRole := "atlas_boot_" + suffix
+	maintenanceRole := "atlas_mnt_" + suffix
 	migPass := randomPassword(t)
 	runPass := randomPassword(t)
+	maintPass := randomPassword(t)
 	if _, err := adminPool.Exec(ctx, `CREATE DATABASE `+pgx.Identifier{databaseName}.Sanitize()); err != nil {
 		adminPool.Close()
 		t.Skipf("privilege-test database creation unavailable: %v", err)
@@ -64,13 +68,14 @@ func newProvisionTestDatabase(t *testing.T) *provisionTestDatabase {
 	testDB := &provisionTestDatabase{
 		adminURL: adminURL, databaseURL: databaseURL, databaseName: databaseName,
 		adminPool: adminPool, adminRole: adminRole, migration: migrationRole,
-		runtime: runtimeRole, bootstrap: bootstrapRole, migPass: migPass, runPass: runPass,
+		runtime: runtimeRole, bootstrap: bootstrapRole, maintenance: maintenanceRole,
+		migPass: migPass, runPass: runPass, maintPass: maintPass,
 	}
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
 		_, _ = adminPool.Exec(cleanupCtx, `DROP DATABASE IF EXISTS `+pgx.Identifier{databaseName}.Sanitize()+` WITH (FORCE)`)
-		for _, role := range []string{migrationRole, runtimeRole, bootstrapRole} {
+		for _, role := range []string{migrationRole, runtimeRole, bootstrapRole, maintenanceRole} {
 			_, _ = adminPool.Exec(cleanupCtx, `DROP ROLE IF EXISTS `+pgx.Identifier{role}.Sanitize())
 		}
 		adminPool.Close()
@@ -88,13 +93,15 @@ func (db *provisionTestDatabase) provision(t *testing.T, mode ProvisionMode, mig
 	}
 	defer pool.Close()
 	if err := Provision(ctx, pool, ProvisionOptions{
-		Mode:              mode,
-		BootstrapRole:     db.adminRole,
-		MigrationRole:     db.migration,
-		RuntimeRole:       db.runtime,
-		MigrationPassword: migrationPassword,
-		RuntimePassword:   runtimePassword,
-		DatabaseName:      db.databaseName,
+		Mode:                mode,
+		BootstrapRole:       db.adminRole,
+		MigrationRole:       db.migration,
+		RuntimeRole:         db.runtime,
+		MaintenanceRole:     db.maintenance,
+		MigrationPassword:   migrationPassword,
+		RuntimePassword:     runtimePassword,
+		MaintenancePassword: db.maintPass,
+		DatabaseName:        db.databaseName,
 	}); err != nil {
 		t.Fatalf("Provision(%s) error = %v", mode, err)
 	}
@@ -106,6 +113,10 @@ func (db *provisionTestDatabase) migrationURL() string {
 
 func (db *provisionTestDatabase) runtimeURL() string {
 	return replaceUserPassword(nil, db.databaseURL, db.runtime, db.runPass)
+}
+
+func (db *provisionTestDatabase) maintenanceURL() string {
+	return replaceUserPassword(nil, db.databaseURL, db.maintenance, db.maintPass)
 }
 
 func (db *provisionTestDatabase) migrate(t *testing.T) {
@@ -125,6 +136,26 @@ func (db *provisionTestDatabase) migrate(t *testing.T) {
 	}
 	if err := ReconcileRuntimePrivileges(ctx, pool, db.runtime); err != nil {
 		t.Fatalf("ReconcileRuntimePrivileges() error = %v", err)
+	}
+	if err := ReconcileMaintenancePrivileges(ctx, pool, db.maintenance); err != nil {
+		t.Fatalf("ReconcileMaintenancePrivileges() error = %v", err)
+	}
+}
+
+func (db *provisionTestDatabase) verifyMaintenance(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, db.maintenanceURL())
+	if err != nil {
+		t.Fatalf("connect maintenance database: %v", err)
+	}
+	defer pool.Close()
+	if err := VerifyMaintenancePrivileges(ctx, pool, MaintenancePrivilegeOptions{
+		Role:     db.maintenance,
+		Database: db.databaseName,
+	}); err != nil {
+		t.Fatalf("VerifyMaintenancePrivileges() error = %v", err)
 	}
 }
 
@@ -152,6 +183,7 @@ func TestProvisionFreshAndMigrateWithSeparateRoles(t *testing.T) {
 	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
 	db.migrate(t)
 	db.verifyRuntime(t)
+	db.verifyMaintenance(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1272,4 +1304,231 @@ func randomPassword(t *testing.T) string {
 		t.Fatalf("generate test password: %v", err)
 	}
 	return hex.EncodeToString(bytes[:])
+}
+
+func TestMaintenanceRoleCanOnlyRunWebhookRetention(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+	db.verifyMaintenance(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	databasePool, err := pgxpool.New(ctx, db.databaseURL)
+	if err != nil {
+		t.Fatalf("connect retention test database: %v", err)
+	}
+	defer databasePool.Close()
+	var endpointID int64
+	if err := databasePool.QueryRow(ctx, `INSERT INTO atlas_webhook_endpoints (name, url, secret, event_types)
+VALUES ('maintenance', 'https://example.test/maintenance', 'secret', ARRAY['record.created']) RETURNING id`).Scan(&endpointID); err != nil {
+		t.Fatalf("insert maintenance endpoint: %v", err)
+	}
+	if _, err := databasePool.Exec(ctx, `INSERT INTO atlas_webhook_deliveries
+(endpoint_id, event_id, event_type, payload, status, delivered_at, updated_at)
+VALUES ($1, 'maintenance-old', 'record.created', '{}'::jsonb, 'succeeded', now() - interval '91 days', now() - interval '91 days')`, endpointID); err != nil {
+		t.Fatalf("insert maintenance delivery: %v", err)
+	}
+
+	maintenancePool, err := pgxpool.New(ctx, db.maintenanceURL())
+	if err != nil {
+		t.Fatalf("connect maintenance database: %v", err)
+	}
+	defer maintenancePool.Close()
+	if err := VerifyMaintenancePrivileges(ctx, maintenancePool, MaintenancePrivilegeOptions{Role: db.maintenance, Database: db.databaseName}); err != nil {
+		t.Fatalf("VerifyMaintenancePrivileges() error = %v", err)
+	}
+	result, err := CleanupWebhookDeliveries(ctx, maintenancePool, DefaultWebhookRetentionOptions())
+	if err != nil || result.SucceededDeleted != 1 {
+		t.Fatalf("maintenance cleanup = %+v, error = %v, want one deletion", result, err)
+	}
+	var count int
+	if err := maintenancePool.QueryRow(ctx, `SELECT count(*) FROM atlas_schema_migrations`).Scan(&count); err != nil {
+		t.Fatalf("maintenance ledger read error = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "insert record", sql: `INSERT INTO atlas_records (name, email) VALUES ('maintenance', 'maintenance@example.test')`},
+		{name: "delete record", sql: `DELETE FROM atlas_records`},
+		{name: "update delivery", sql: `UPDATE atlas_webhook_deliveries SET status = 'pending'`},
+		{name: "delete ledger", sql: `DELETE FROM atlas_schema_migrations`},
+		{name: "create table", sql: `CREATE TABLE maintenance_should_not_create (id integer)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := maintenancePool.Exec(ctx, tc.sql); err == nil {
+				t.Fatalf("maintenance role unexpectedly succeeded: %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestRuntimeRoleCannotDeleteWebhookDeliveries(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	runtimePool, err := pgxpool.New(ctx, db.runtimeURL())
+	if err != nil {
+		t.Fatalf("connect runtime database: %v", err)
+	}
+	defer runtimePool.Close()
+	if _, err := runtimePool.Exec(ctx, `DELETE FROM atlas_webhook_deliveries`); err == nil {
+		t.Fatal("runtime role unexpectedly has DELETE on webhook deliveries")
+	}
+	var allowed bool
+	if err := runtimePool.QueryRow(ctx, `SELECT has_table_privilege(current_user, 'atlas_webhook_deliveries', 'DELETE')`).Scan(&allowed); err != nil {
+		t.Fatalf("inspect runtime delivery DELETE: %v", err)
+	}
+	if allowed {
+		t.Fatal("runtime role has DELETE on webhook deliveries")
+	}
+}
+
+func TestMaintenancePrivilegeVerificationRejectsUnrelatedGrants(t *testing.T) {
+	db := newProvisionTestDatabase(t)
+	db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+	db.migrate(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	databasePool, err := pgxpool.New(ctx, db.databaseURL)
+	if err != nil {
+		t.Fatalf("connect privilege test database: %v", err)
+	}
+	defer databasePool.Close()
+	if _, err := databasePool.Exec(ctx, `GRANT DELETE ON atlas_records TO `+quoteIdentifier(db.maintenance)); err != nil {
+		t.Fatalf("grant unrelated maintenance privilege: %v", err)
+	}
+	maintenancePool, err := pgxpool.New(ctx, db.maintenanceURL())
+	if err != nil {
+		t.Fatalf("connect maintenance database: %v", err)
+	}
+	defer maintenancePool.Close()
+	err = VerifyMaintenancePrivileges(ctx, maintenancePool, MaintenancePrivilegeOptions{Role: db.maintenance, Database: db.databaseName})
+	if !errors.Is(err, ErrMaintenancePrivilegesExcessive) {
+		t.Fatalf("VerifyMaintenancePrivileges() error = %v, want ErrMaintenancePrivilegesExcessive", err)
+	}
+	if err := ReconcileMaintenancePrivileges(ctx, databasePool, db.maintenance); err != nil {
+		t.Fatalf("ReconcileMaintenancePrivileges() after unrelated grant error = %v", err)
+	}
+	if err := VerifyMaintenancePrivileges(ctx, maintenancePool, MaintenancePrivilegeOptions{Role: db.maintenance, Database: db.databaseName}); err != nil {
+		t.Fatalf("VerifyMaintenancePrivileges() after reconcile error = %v", err)
+	}
+
+	if _, err := databasePool.Exec(ctx, `CREATE TABLE maintenance_operator_table (id integer PRIMARY KEY)`); err != nil {
+		t.Fatalf("create operator-owned table: %v", err)
+	}
+	migrationPool, err := pgxpool.New(ctx, db.migrationURL())
+	if err != nil {
+		t.Fatalf("connect migration database for operator-table reconcile: %v", err)
+	}
+	defer migrationPool.Close()
+	if err := ReconcileMaintenancePrivileges(ctx, migrationPool, db.maintenance); err != nil {
+		t.Fatalf("ReconcileMaintenancePrivileges() with operator-owned table error = %v", err)
+	}
+}
+
+func TestMaintenancePrivilegeVerificationRejectsAllRelationKindsAndSchemas(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup []string
+		grant string
+	}{
+		{
+			name:  "view",
+			setup: []string{`CREATE VIEW maintenance_unrelated_view AS SELECT id FROM atlas_records`},
+			grant: `GRANT SELECT ON maintenance_unrelated_view TO %s`,
+		},
+		{
+			name:  "public view",
+			setup: []string{`CREATE VIEW maintenance_unrelated_view AS SELECT id FROM atlas_records`},
+			grant: `GRANT SELECT ON maintenance_unrelated_view TO PUBLIC`,
+		},
+		{
+			name:  "partitioned table",
+			setup: []string{`CREATE TABLE maintenance_unrelated_partitioned (id integer) PARTITION BY RANGE (id)`},
+			grant: `GRANT SELECT ON maintenance_unrelated_partitioned TO %s`,
+		},
+		{
+			name:  "materialized view",
+			setup: []string{`CREATE MATERIALIZED VIEW maintenance_unrelated_matview AS SELECT id FROM atlas_records WITH NO DATA`},
+			grant: `GRANT SELECT ON maintenance_unrelated_matview TO %s`,
+		},
+		{
+			name: "table in another schema",
+			setup: []string{
+				`CREATE SCHEMA maintenance_other_schema`,
+				`CREATE TABLE maintenance_other_schema.unrelated (id integer)`,
+			},
+			grant: `GRANT SELECT ON maintenance_other_schema.unrelated TO %s`,
+		},
+		{
+			name: "sequence in another schema",
+			setup: []string{
+				`CREATE SCHEMA maintenance_other_schema`,
+				`CREATE SEQUENCE maintenance_other_schema.unrelated_sequence`,
+			},
+			grant: `GRANT USAGE ON SEQUENCE maintenance_other_schema.unrelated_sequence TO %s`,
+		},
+		{
+			name:  "column grant",
+			setup: []string{},
+			grant: `GRANT SELECT (name) ON atlas_records TO %s`,
+		},
+		{
+			name:  "usage on another schema",
+			setup: []string{`CREATE SCHEMA maintenance_other_schema`},
+			grant: `GRANT USAGE ON SCHEMA maintenance_other_schema TO %s`,
+		},
+		{
+			name:  "public usage on another schema",
+			setup: []string{`CREATE SCHEMA maintenance_other_schema`},
+			grant: `GRANT USAGE ON SCHEMA maintenance_other_schema TO PUBLIC`,
+		},
+		{
+			name:  "schema grant option on application schema",
+			setup: []string{},
+			grant: `GRANT USAGE ON SCHEMA public TO %s WITH GRANT OPTION`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newProvisionTestDatabase(t)
+			db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+			db.migrate(t)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			databasePool, err := pgxpool.New(ctx, db.databaseURL)
+			if err != nil {
+				t.Fatalf("connect privilege test database: %v", err)
+			}
+			defer databasePool.Close()
+			role := quoteIdentifier(db.maintenance)
+			for _, statement := range tc.setup {
+				if _, err := databasePool.Exec(ctx, strings.ReplaceAll(statement, "%s", role)); err != nil {
+					t.Fatalf("apply test setup: %v", err)
+				}
+			}
+			if _, err := databasePool.Exec(ctx, strings.ReplaceAll(tc.grant, "%s", role)); err != nil {
+				t.Fatalf("grant test privilege: %v", err)
+			}
+
+			maintenancePool, err := pgxpool.New(ctx, db.maintenanceURL())
+			if err != nil {
+				t.Fatalf("connect maintenance database: %v", err)
+			}
+			defer maintenancePool.Close()
+			err = VerifyMaintenancePrivileges(ctx, maintenancePool, MaintenancePrivilegeOptions{Role: db.maintenance, Database: db.databaseName})
+			if !errors.Is(err, ErrMaintenancePrivilegesExcessive) {
+				t.Fatalf("VerifyMaintenancePrivileges() error = %v, want ErrMaintenancePrivilegesExcessive", err)
+			}
+		})
+	}
 }

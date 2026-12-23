@@ -19,13 +19,15 @@ const (
 )
 
 type ProvisionOptions struct {
-	Mode              ProvisionMode
-	BootstrapRole     string
-	MigrationRole     string
-	RuntimeRole       string
-	MigrationPassword string
-	RuntimePassword   string
-	DatabaseName      string
+	Mode                ProvisionMode
+	BootstrapRole       string
+	MigrationRole       string
+	RuntimeRole         string
+	MaintenanceRole     string
+	MigrationPassword   string
+	RuntimePassword     string
+	MaintenancePassword string
+	DatabaseName        string
 }
 
 var roleNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -38,8 +40,31 @@ func ValidateRoleName(role string) error {
 }
 
 func ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole string) error {
-	if bootstrapRole == migrationRole || bootstrapRole == runtimeRole || migrationRole == runtimeRole {
-		return errors.New("bootstrap, migration, and runtime roles must be different")
+	return ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, "")
+}
+
+// ValidateProvisionRoles validates every configured login role, including the
+// optional maintenance role. Empty optional roles are ignored for backward
+// compatibility with installations that have not yet provisioned maintenance.
+func ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, maintenanceRole string) error {
+	roles := []string{bootstrapRole, migrationRole, runtimeRole, maintenanceRole}
+	for _, role := range roles {
+		if role == "" {
+			continue
+		}
+		if err := ValidateRoleName(role); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < len(roles); i++ {
+		if roles[i] == "" {
+			continue
+		}
+		for j := i + 1; j < len(roles); j++ {
+			if roles[i] == roles[j] {
+				return errors.New("bootstrap, migration, runtime, and maintenance roles must be different")
+			}
+		}
 	}
 	return nil
 }
@@ -53,16 +78,11 @@ func Provision(ctx context.Context, pool *pgxpool.Pool, options ProvisionOptions
 	if options.Mode != ProvisionFresh && options.Mode != ProvisionUpgrade {
 		return errors.New("provision mode must be fresh or upgrade")
 	}
-	for _, role := range []string{options.BootstrapRole, options.MigrationRole, options.RuntimeRole} {
-		if err := ValidateRoleName(role); err != nil {
-			return err
-		}
+	if err := ValidateProvisionRoles(options.BootstrapRole, options.MigrationRole, options.RuntimeRole, options.MaintenanceRole); err != nil {
+		return err
 	}
 	if strings.TrimSpace(options.DatabaseName) == "" {
 		return errors.New("database name is required")
-	}
-	if err := ValidateDistinctRoles(options.BootstrapRole, options.MigrationRole, options.RuntimeRole); err != nil {
-		return err
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -100,6 +120,11 @@ func Provision(ctx context.Context, pool *pgxpool.Pool, options ProvisionOptions
 	}
 	if err := ensureRole(ctx, tx, options.RuntimeRole, options.RuntimePassword); err != nil {
 		return err
+	}
+	if options.MaintenanceRole != "" {
+		if err := ensureRole(ctx, tx, options.MaintenanceRole, options.MaintenancePassword); err != nil {
+			return err
+		}
 	}
 	if err := grantDatabaseAndSchema(ctx, tx, options); err != nil {
 		return err
@@ -147,13 +172,18 @@ func grantDatabaseAndSchema(ctx context.Context, tx pgx.Tx, options ProvisionOpt
 	database := quoteIdentifier(options.DatabaseName)
 	migration := quoteIdentifier(options.MigrationRole)
 	runtime := quoteIdentifier(options.RuntimeRole)
+	loginRoles := []string{migration, runtime}
+	if options.MaintenanceRole != "" {
+		loginRoles = append(loginRoles, quoteIdentifier(options.MaintenanceRole))
+	}
+	loginList := strings.Join(loginRoles, ", ")
 	statements := []string{
 		`REVOKE TEMPORARY, CREATE ON DATABASE ` + database + ` FROM PUBLIC`,
-		`REVOKE ALL PRIVILEGES ON DATABASE ` + database + ` FROM ` + migration + `, ` + runtime,
-		`GRANT CONNECT ON DATABASE ` + database + ` TO ` + migration + `, ` + runtime,
+		`REVOKE ALL PRIVILEGES ON DATABASE ` + database + ` FROM ` + loginList,
+		`GRANT CONNECT ON DATABASE ` + database + ` TO ` + loginList,
 		`REVOKE CREATE ON SCHEMA public FROM PUBLIC`,
-		`REVOKE ALL PRIVILEGES ON SCHEMA public FROM ` + migration + `, ` + runtime,
-		`GRANT USAGE ON SCHEMA public TO ` + migration + `, ` + runtime,
+		`REVOKE ALL PRIVILEGES ON SCHEMA public FROM ` + loginList,
+		`GRANT USAGE ON SCHEMA public TO ` + loginList,
 		`GRANT CREATE ON SCHEMA public TO ` + migration,
 	}
 	for _, statement := range statements {

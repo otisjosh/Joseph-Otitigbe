@@ -8,25 +8,28 @@ Atlas is a Go HTTP API for enterprise records, PostgreSQL persistence, API-key a
 - Node.js 22.12 or newer with npm 10.9.2 or newer to build the admin dashboard.
 - PostgreSQL 16 for the supported CI and integration-test configuration.
 - Docker Engine with the Compose v2 plugin for the complete local stack.
-- Separate PostgreSQL bootstrap, migration, and runtime roles. The migration role owns the application tables and sequences; the runtime role receives only the explicit DML and sequence privileges it needs. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md).
+- Separate PostgreSQL bootstrap, migration, runtime, and webhook-maintenance roles. The migration role owns the application tables and sequences; the runtime role receives only the explicit DML and sequence privileges it needs; the maintenance role receives only the delivery-table privileges required for retention cleanup. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md) and [docs/WEBHOOK_RETENTION.md](docs/WEBHOOK_RETENTION.md).
 
 ## PostgreSQL and environment setup
 
 Install and start PostgreSQL 16 using your platform's package manager or approved development environment. Create a local database named `atlas` (for example, with `createdb atlas`) and a bootstrap role that owns it, according to your PostgreSQL installation.
 
-Set the bootstrap, migration, and runtime connection settings from your local environment or approved secret manager. The bootstrap, migration, and runtime role names must be distinct; provisioning, migration, and server startup reject duplicate names. For direct `go run` processes, export values into the environment; Go does not load `.env` files automatically. For Docker Compose, copy `.env.example` to `.env`; Compose uses it for variable interpolation and passes passwords separately as `PGPASSWORD`, so passwords are not placed in URLs. Never commit populated environment files or credentials. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md) for the role model and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete Compose runbook.
+Set the bootstrap, migration, runtime, and maintenance connection settings from your local environment or approved secret manager. The bootstrap, migration, runtime, and maintenance role names must be distinct; provisioning, migration, and server startup reject duplicate names. For direct `go run` processes, export values into the environment; Go does not load `.env` files automatically. For Docker Compose, copy `.env.example` to `.env`; Compose uses it for variable interpolation and passes passwords separately as `PGPASSWORD`, so passwords are not placed in URLs. Never commit populated environment files or credentials. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md) for the role model and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete Compose runbook.
 
 ```sh
 export ATLAS_DATABASE_SSL_MODE='disable' # local PostgreSQL only; production uses verify-full
 export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://<bootstrap-user>:<password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<password>@localhost:5432/atlas?sslmode=disable'
 export DATABASE_URL='postgres://atlas_runtime:<password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_MAINTENANCE_DATABASE_URL='postgres://atlas_maintenance:<password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_BOOTSTRAP_ROLE='<bootstrap-user>'
 export ATLAS_MIGRATION_ROLE='atlas_migrator'
 export ATLAS_RUNTIME_ROLE='atlas_runtime'
+export ATLAS_MAINTENANCE_ROLE='atlas_maintenance'
 export ATLAS_DATABASE_NAME='atlas'
 export ATLAS_MIGRATION_PASSWORD='<migration-password>'
 export ATLAS_RUNTIME_PASSWORD='<runtime-password>'
+export ATLAS_MAINTENANCE_PASSWORD='<maintenance-password>'
 export ATLAS_ADDR=':8080'
 ```
 
@@ -36,6 +39,7 @@ For a fresh database, create the roles and ownership model once, then migrate an
 go run ./cmd/atlas provision
 go run ./cmd/atlas migrate
 go run ./cmd/atlas db-check
+go run ./cmd/atlas webhook-retention
 ```
 
 Atlas also applies bounded request-abuse controls. Defaults are:
@@ -62,7 +66,7 @@ On shutdown Atlas stops claiming new deliveries, waits up to the shutdown timeou
 
 The resolved-client budget is applied to protected-route requests before authentication using one canonical client identity. When `ATLAS_TRUSTED_PROXY_CIDRS` is empty, that identity is the direct socket peer and all forwarding headers are ignored. When the immediate peer is in a configured trusted CIDR, Atlas traverses `X-Forwarded-For` from right to left: trusted proxy hops are skipped, the first valid untrusted address is used, and malformed entries before that address cause a safe fallback to the immediate peer. Malformed entries to the left of an already-resolved client are ignored. Atlas ignores `Forwarded` and `X-Real-IP`. `X-Forwarded-Proto` is accepted only from a trusted immediate peer, only as exactly one `http` or `https` value; ambiguous or multiple values do not satisfy HTTPS enforcement or produce HSTS. The proxy must overwrite both forwarding headers. If no usable client address is found, the peer address is used; malformed direct addresses share a single documented `unknown` fallback bucket. After the selector lookup and secret verification, the per-key budget is checked before the last-used/revocation recheck write; a rejected request never reaches authorization or a handler. When multiple clients connect through a proxy, configure the proxy trust correctly so they do not share its source-address budget. Rate state is in memory per Atlas process and does not coordinate across replicas. A full table rejects new identities with `429` until expired entries are cleaned; existing entries remain bounded and usable within their configured budgets. Health probes use reserved capacity separate from the normal request limit: up to 16 liveness handlers and up to 2 readiness checks can run concurrently. Readiness checks still use the existing two-second PostgreSQL ping timeout; excess health requests fail fast with 503 instead of starting unbounded database work.
 
-Production PostgreSQL connections require TLS with certificate-chain and hostname verification. Set `ATLAS_DATABASE_SSL_MODE=verify-full` and put the provider's CA certificate PEM in `ATLAS_DATABASE_CA_CERT` through the approved secret manager or encrypted deployment configuration. Atlas loads the CA from that environment value, verifies the server certificate and hostname, and fails the connection on any verification error; it does not retry with a weaker TLS mode. The same policy applies to runtime and migration connections, and to provisioning, `db-check`, and `provision-key`. `ATLAS_DATABASE_SSL_MODE` defaults to `verify-full`, so a missing CA stops startup rather than falling back to plaintext.
+Production PostgreSQL connections require TLS with certificate-chain and hostname verification. Set `ATLAS_DATABASE_SSL_MODE=verify-full` and put the provider's CA certificate PEM in `ATLAS_DATABASE_CA_CERT` through the approved secret manager or encrypted deployment configuration. Atlas loads the CA from that environment value, verifies the server certificate and hostname, and fails the connection on any verification error; it does not retry with a weaker TLS mode. The same policy applies to runtime and migration connections, and to provisioning, `db-check`, `provision-key`, and `webhook-retention`. `ATLAS_DATABASE_SSL_MODE` defaults to `verify-full`, so a missing CA stops startup rather than falling back to plaintext.
 
 `ATLAS_DATABASE_SSL_MODE=disable` is an explicit local-development exception for PostgreSQL reachable only on the private Compose network. Do not use it for deployed databases. `sslmode=disable` in a URL does not override the TLS mode selected by `ATLAS_DATABASE_SSL_MODE`; Atlas applies the environment policy to every connection. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#postgresql-tls) for DigitalOcean Managed PostgreSQL configuration and the difference between `verify-full` and encryption-only modes. URL-encode reserved characters in connection credentials.
 
@@ -77,11 +81,11 @@ PostgreSQL pool behavior is explicit for every database command:
 | `ATLAS_DB_POOL_HEALTH_CHECK_PERIOD` | `30s` | Interval for pool health and minimum-connection checks. |
 | `ATLAS_DB_CONNECT_TIMEOUT` | `5s` | Bound for establishing a connection and for pool liveness pings. |
 
-The same values are applied to runtime, migration, provisioning, `db-check`, and `provision-key` connections. Environment values override any `pool_*` parameters embedded in a connection URL. A URL cannot silently raise the pool limit or disable the configured lifecycle bounds. The initial deployment target is one Atlas application instance; the budget is:
+The same values are applied to runtime, migration, provisioning, `db-check`, `provision-key`, and `webhook-retention` connections. Environment values override any `pool_*` parameters embedded in a connection URL. A URL cannot silently raise the pool limit or disable the configured lifecycle bounds. The initial deployment target is one Atlas application instance; the budget is:
 
 `maximum application connections = ATLAS_DB_POOL_MAX_CONNS × number of Atlas instances`
 
-With the default of 5 and one instance, the runtime budget is 5. Reserve additional capacity for the one-shot migration and provisioning processes, `db-check`, administration, monitoring, and headroom. Do not size the pool from CPU count. When App Platform instances increase, recalculate the budget or reduce the per-instance limit; the defaults are not a performance claim and have not been validated against a production DigitalOcean deployment. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#postgresql-connection-pool) for the full sizing guidance.
+With the default of 5 and one instance, the runtime budget is 5. Reserve additional capacity for the one-shot migration, provisioning, `db-check`, and retention-maintenance processes, administration, monitoring, and headroom. Do not size the pool from CPU count. When App Platform instances increase, recalculate the budget or reduce the per-instance limit; the defaults are not a performance claim and have not been validated against a production DigitalOcean deployment. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#postgresql-connection-pool) for the full sizing guidance.
 
 ## Database migrations
 
@@ -95,7 +99,7 @@ go run ./cmd/atlas migrate
 
 `atlas migrate` applies pending forward migrations in one transaction, records them in `atlas_schema_migrations`, verifies the resulting schema, logs the from/to version and duration, and exits non-zero on failure. A PostgreSQL advisory transaction lock serializes concurrent migration processes. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files and never runs down migrations or automatically drops or rewrites existing tables.
 
-The application and `provision-key` verify schema compatibility and the runtime privilege model; they do not execute migrations. This binary supports schema version **16 exactly**. Startup fails clearly if the database is older, newer, missing a migration, or contains an unknown migration version. The compatibility range is defined in `internal/postgres/migrate.go`; a future expand-contract release may widen it only with compatibility tests.
+The application and `provision-key` verify schema compatibility and the runtime privilege model; they do not execute migrations. This binary supports schema version **17 exactly**. Startup fails clearly if the database is older, newer, missing a migration, or contains an unknown migration version. The compatibility range is defined in `internal/postgres/migrate.go`; a future expand-contract release may widen it only with compatibility tests.
 
 Migration limits are independently configurable:
 
@@ -107,7 +111,7 @@ ATLAS_MIGRATION_STATEMENT_TIMEOUT=10m
 
 `ATLAS_MIGRATION_TIMEOUT` bounds the whole command. `ATLAS_MIGRATION_LOCK_TIMEOUT` bounds waiting for the advisory lock and other database locks. `ATLAS_MIGRATION_STATEMENT_TIMEOUT` bounds individual SQL statements. All values must be valid Go durations.
 
-For a fresh database, create the database and bootstrap role, set the three connection URLs, run `atlas provision`, run `atlas migrate`, run `atlas db-check`, then start Atlas and provision the first administrator key. For an existing database, take and verify a backup, test the new image and migration against staging or a restored copy, run `atlas provision` in `upgrade` mode, run `atlas migrate`, then start the new application version. Provisioning revokes database `TEMPORARY` and `CREATE` from `PUBLIC`, so shared-database deployments need an explicit impact assessment for other users; it revokes only schema `CREATE` from `PUBLIC` and preserves `PUBLIC` schema `USAGE`. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md#existing-database-upgrade) for the ownership-transfer procedure. Keep a restorable backup available; schema downgrade is not automated. The migration 8 down SQL drops `expires_at` and discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses. Do not run down migrations as routine rollback; coordinate a reviewed restore or explicit policy decision before downgrading.
+For a fresh database, create the database and bootstrap role, set the four connection URLs, run `atlas provision`, run `atlas migrate`, run `atlas db-check`, then start Atlas and provision the first administrator key. For an existing database, take and verify a backup, test the new image and migration against staging or a restored copy, run `atlas provision` in `upgrade` mode, run `atlas migrate`, then start the new application version. Provisioning revokes database `TEMPORARY` and `CREATE` from `PUBLIC`, so shared-database deployments need an explicit impact assessment for other users; it revokes only schema `CREATE` from `PUBLIC` and preserves `PUBLIC` schema `USAGE`. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md#existing-database-upgrade) for the ownership-transfer procedure. Keep a restorable backup available; schema downgrade is not automated. The migration 8 down SQL drops `expires_at` and discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses. Migration 16 adds webhook delivery claim tokens and lease expiry. Migration 17 adds partial indexes for webhook delivery retention and is a forward-only index change. Do not run down migrations as routine rollback; coordinate a reviewed restore or explicit policy decision before downgrading.
 
 If startup reports a newer schema, the binary is older than the database. Do not try to force it to start: deploy the matching newer application image or restore a compatible database. If startup reports an older or incomplete schema, run `atlas migrate` with the matching image and verify the migration ledger before retrying.
 
@@ -267,6 +271,7 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 - Admins can register webhook endpoints with `POST /webhooks`; `record.created`, `record.updated`, and `record.deleted` events are delivered with HMAC-SHA256 signatures and bounded retries. `PATCH /webhooks/{id}` updates a name, URL, event subscription, or active state without rotating the signing secret, and `POST /webhooks/{id}/rotate-secret` replaces the secret and returns it once.
 - Failed or succeeded webhook deliveries can be replayed with `POST /webhooks/{id}/deliveries/{deliveryID}/replay`; the original event ID and payload are preserved for idempotent consumers.
 - The webhook worker stops claiming during application shutdown, waits for in-flight requests up to `ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT`, and leaves unfinished claims recoverable after `ATLAS_WEBHOOK_LEASE_DURATION`. Delivery is at least once; consumers must tolerate duplicates around crashes and restarts.
+- `atlas webhook-retention` deletes successful deliveries after 90 days and finally failed deliveries after 180 days in bounded, idempotent batches. Pending and delivering rows are never deleted. See [docs/WEBHOOK_RETENTION.md](docs/WEBHOOK_RETENTION.md).
 - Structured JSON logs include method, route template, status, duration, and request ID. Logs exclude raw paths, query strings, headers, request bodies, credentials, API keys, and record fields.
 
 All API routes except the two public probes require a bearer API key. The `/admin/` static dashboard shell is public but contains no data; every API call it makes still requires an administrator key. Reader keys retrieve records; writer keys retrieve, create, update, and delete records; admins manage API keys, built-in roles, audit logs, and webhook endpoints. Permissions are predefined. The last active administrator cannot be revoked or downgraded. Admins can rotate keys with `POST /api-keys/{id}/rotate`; rotation atomically creates a new one-time credential and revokes its source key. The role and expiry are inherited unless explicitly replaced, and an expiry is never silently removed.
@@ -295,7 +300,7 @@ The repository's `redocly.yaml` checks OpenAPI structure and references and trea
 
 ## Tests and static analysis
 
-Set `DATABASE_URL` and `ATLAS_TEST_ADMIN_DATABASE_URL` to a PostgreSQL 16 test database and set `ATLAS_DATABASE_SSL_MODE=disable` for a trusted local test database before running the full suite. The admin URL is used to create per-test schemas and disposable databases; `DATABASE_URL` is the normal integration-test connection. Create `atlas_migrator` and `atlas_runtime` roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`, grant the migration role schema `CREATE`, and set `ATLAS_BOOTSTRAP_ROLE` (the test database owner, often `postgres`), `ATLAS_MIGRATION_ROLE`, `ATLAS_RUNTIME_ROLE`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD`. Integration tests skip when the URLs are unset. GitHub Actions provisions the roles and a disposable PostgreSQL 16 service.
+Set `DATABASE_URL` and `ATLAS_TEST_ADMIN_DATABASE_URL` to a PostgreSQL 16 test database and set `ATLAS_DATABASE_SSL_MODE=disable` for a trusted local test database before running the full suite. The admin URL is used to create per-test schemas and disposable databases; `DATABASE_URL` is the normal integration-test connection. Create `atlas_migrator`, `atlas_runtime`, and `atlas_maintenance` roles with `NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT`, grant the migration role schema `CREATE`, grant the maintenance role schema `USAGE`, and set `ATLAS_BOOTSTRAP_ROLE` (the test database owner, often `postgres`), `ATLAS_MIGRATION_ROLE`, `ATLAS_RUNTIME_ROLE`, `ATLAS_MAINTENANCE_ROLE`, `ATLAS_MIGRATION_PASSWORD`, `ATLAS_RUNTIME_PASSWORD`, and `ATLAS_MAINTENANCE_PASSWORD`. Integration tests skip when the URLs are unset. GitHub Actions provisions the roles and a disposable PostgreSQL 16 service.
 
 ```sh
 go test ./cmd/... ./internal/...

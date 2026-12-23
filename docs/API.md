@@ -246,6 +246,8 @@ A delivery succeeds on any `2xx` response. `408`, `429`, and `5xx` responses are
 
 A claim records an owner token and an expiry equal to `ATLAS_WEBHOOK_LEASE_DURATION` (default 5m). If a process terminates or shutdown cancels a request before the outcome is recorded, the row remains `delivering`; once the lease expires, a worker can reclaim it and retry it. Only the token that currently owns the claim can mark it `succeeded` or update its retry state, so a stale worker cannot overwrite a newer claim. During application shutdown, Atlas stops claiming new deliveries, waits up to `ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT` (default 10s) for in-flight requests, then cancels outstanding requests and leaves their claims for lease recovery. This preserves at-least-once delivery, not exactly-once delivery: a receiver may accept a request even when Atlas fails to record success, so consumers must deduplicate by `X-Atlas-Delivery` or the event ID.
 
+The delivery list does not include expired records indefinitely. A scheduled `atlas webhook-retention` maintenance command deletes `succeeded` deliveries after 90 days using `delivered_at`, and `failed` deliveries after 180 days using the time they entered the final failed state (`updated_at`). It never deletes `pending` or `delivering` deliveries, including expired claims awaiting recovery, and it does not modify audit events or endpoints. The command is outside the HTTP API and uses a dedicated maintenance role; see [WEBHOOK_RETENTION.md](WEBHOOK_RETENTION.md).
+
 ## Audit logs and pagination
 
 `GET /audit-logs` requires `keys:manage` and returns up to 500 events, newest first. The default `limit` is 100. `before_id` is an exclusive cursor: pass the final event ID from the previous page to request older events.

@@ -1,17 +1,20 @@
 # PostgreSQL role model
 
-Atlas uses three PostgreSQL roles. The split keeps migration authority away from
-the long-running HTTP process and keeps the bootstrap credentials out of both
-the migration and runtime containers.
+Atlas uses four PostgreSQL roles. The split keeps migration authority away from
+the long-running HTTP process, keeps the bootstrap credentials out of the
+migration, runtime, and maintenance containers, and gives scheduled retention
+cleanup only the delivery-table privileges it needs.
 
 | Role | Purpose | Required privileges |
 | --- | --- | --- |
 | bootstrap | Creates roles and performs the one-time ownership transfer. | Owns the database and application objects, or is a superuser. Never used by the runtime. |
 | migration | Runs `atlas migrate` and owns the application tables and sequences. | `CONNECT`, schema `USAGE` and `CREATE`, ownership of every application table and sequence. No `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS`, `INHERIT`, database `CREATE`, or database `TEMPORARY`. |
 | runtime | Serves HTTP requests and `provision-key`. | `CONNECT`, schema `USAGE`, exactly the table privileges in `internal/postgres/privileges.go`, and sequence `USAGE`. No DDL, no ownership, no migration-ledger writes, no `TEMPORARY`, and no role memberships. |
+| maintenance | Runs `atlas webhook-retention`. | `CONNECT`, schema `USAGE`, `SELECT` and `DELETE` on `atlas_webhook_deliveries`, and `SELECT` on `atlas_schema_migrations`. No `INSERT`/`UPDATE` on deliveries, no other table or sequence access, no DDL, no ownership, no `TEMPORARY`, and no role memberships. |
 
 All roles are created with `NOINHERIT`. A runtime role with any membership, or a
 migration role with administrative attributes, fails startup and `atlas db-check`.
+The maintenance command verifies its identity and exact ACL before deleting.
 
 ## Connection settings
 
@@ -23,6 +26,7 @@ Use separate settings for each connection. `migrate` never falls back to
 | `ATLAS_BOOTSTRAP_DATABASE_URL` | `atlas provision` |
 | `ATLAS_MIGRATION_DATABASE_URL` | `atlas migrate` |
 | `DATABASE_URL` | the HTTP server, `atlas provision-key`, and `atlas db-check` |
+| `ATLAS_MAINTENANCE_DATABASE_URL` | `atlas webhook-retention` only |
 | `ATLAS_DATABASE_SSL_MODE` | all Atlas database connections |
 | `ATLAS_DATABASE_CA_CERT` | all Atlas database connections using `verify-full` |
 | `ATLAS_DB_POOL_MAX_CONNS` | all Atlas database connections |
@@ -33,10 +37,10 @@ Use separate settings for each connection. `migrate` never falls back to
 | `ATLAS_DB_CONNECT_TIMEOUT` | all Atlas database connections |
 
 The role names are configured with `ATLAS_BOOTSTRAP_ROLE`,
-`ATLAS_MIGRATION_ROLE`, and `ATLAS_RUNTIME_ROLE`. They must be three different
-role names. `ATLAS_DATABASE_NAME` must match the database in each URL.
-Passwords can be supplied by the URL or by `PGPASSWORD`; never commit a
-populated URL or environment file.
+`ATLAS_MIGRATION_ROLE`, `ATLAS_RUNTIME_ROLE`, and `ATLAS_MAINTENANCE_ROLE`.
+They must be four different role names. `ATLAS_DATABASE_NAME` must match the
+database in each URL. Passwords can be supplied by the URL or by `PGPASSWORD`;
+never commit a populated URL or environment file.
 
 ### PostgreSQL TLS
 
@@ -83,17 +87,21 @@ export ATLAS_DB_CONNECT_TIMEOUT=5s
 export ATLAS_BOOTSTRAP_DATABASE_URL='postgres://atlas:<bootstrap-password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_MIGRATION_DATABASE_URL='postgres://atlas_migrator:<migration-password>@localhost:5432/atlas?sslmode=disable'
 export DATABASE_URL='postgres://atlas_runtime:<runtime-password>@localhost:5432/atlas?sslmode=disable'
+export ATLAS_MAINTENANCE_DATABASE_URL='postgres://atlas_maintenance:<maintenance-password>@localhost:5432/atlas?sslmode=disable'
 export ATLAS_BOOTSTRAP_ROLE=atlas
 export ATLAS_MIGRATION_ROLE=atlas_migrator
 export ATLAS_RUNTIME_ROLE=atlas_runtime
+export ATLAS_MAINTENANCE_ROLE=atlas_maintenance
 export ATLAS_DATABASE_NAME=atlas
 export ATLAS_MIGRATION_PASSWORD='<migration-password>'
 export ATLAS_RUNTIME_PASSWORD='<runtime-password>'
+export ATLAS_MAINTENANCE_PASSWORD='<maintenance-password>'
 
 go run ./cmd/atlas provision
 go run ./cmd/atlas migrate
 go run ./cmd/atlas db-check
 go run ./cmd/atlas provision-key --name initial-admin --role admin
+go run ./cmd/atlas webhook-retention
 ```
 
 `provision` with `ATLAS_PROVISION_MODE=fresh` refuses to continue if any
@@ -116,9 +124,9 @@ go run ./cmd/atlas db-check
 schema privilege model, and transfers ownership. It revokes database `TEMPORARY`
 and `CREATE` from `PUBLIC`, but revokes only `CREATE` on schema `public` from
 `PUBLIC`; `PUBLIC` schema `USAGE` remains available to unrelated roles. It
-removes direct migration/runtime schema privileges before granting explicit
-`USAGE` to both roles and `CREATE` to the migration role. It never resets an
-existing role password. It also removes unexpected migration-role memberships,
+removes direct migration/runtime/maintenance schema privileges before granting
+explicit `USAGE` to all three login roles and `CREATE` to the migration role.
+It never resets an existing role password. It also removes unexpected migration-role memberships,
 preserves an unavoidable bootstrap creator `ADMIN` membership, and disables
 bootstrap `SET` access where PostgreSQL permissions allow it. If that access
 cannot be disabled, provisioning fails rather than reporting a false success.
@@ -214,7 +222,10 @@ operator can use the same ordering.
 
 5. Run `atlas migrate`. It discovers sequence names from `pg_depend` and the
    PostgreSQL catalogs; it does not assume names such as `<table>_id_seq`.
-   After the migrations, `atlas migrate` reconciles the runtime ACL matrix.
+   After the migrations, `atlas migrate` reconciles the runtime ACL matrix and
+   the dedicated maintenance ACL. The maintenance role receives only
+   `SELECT, DELETE` on `atlas_webhook_deliveries` and `SELECT` on
+   `atlas_schema_migrations`.
 
 6. Run `atlas db-check` with the runtime URL. It uses effective privilege
    functions (`has_table_privilege`, `has_sequence_privilege`,
@@ -222,6 +233,33 @@ operator can use the same ordering.
    grants. It fails if `PUBLIC` still confers `TEMPORARY`, if the runtime role
    owns an object, if it has a membership, or if an unexpected table/sequence
    is reachable.
+
+## Maintenance ACL and existing installations
+
+`atlas provision` creates `atlas_maintenance` as a login role with the same
+`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT` attributes as the
+other login roles. It receives database `CONNECT` and schema `USAGE`, never
+schema `CREATE`. After migrations, `atlas migrate` grants only:
+
+```sql
+GRANT SELECT, DELETE ON atlas_webhook_deliveries TO atlas_maintenance;
+GRANT SELECT ON atlas_schema_migrations TO atlas_maintenance;
+```
+
+The maintenance password is supplied to `atlas provision` as
+`ATLAS_MAINTENANCE_PASSWORD` and to the cleanup command through
+`ATLAS_MAINTENANCE_DATABASE_URL` or `PGPASSWORD`. It is not supplied to the
+runtime or migration containers. Existing installations should run
+`ATLAS_PROVISION_MODE=upgrade atlas provision`, then `atlas migrate`, before
+running `atlas webhook-retention`. Provisioning is idempotent and preserves the
+existing role password. The runtime role never receives `DELETE` on webhook
+deliveries.
+
+`atlas webhook-retention` verifies `current_user`, database identity, role
+attributes, zero memberships, schema/database authority, exact delivery and
+ledger privileges, and no access to unrelated tables or sequences. If the role
+is over-privileged or under-provisioned, the command exits nonzero without
+deleting rows.
 
 ## Runtime ACL enforcement for future migrations
 
