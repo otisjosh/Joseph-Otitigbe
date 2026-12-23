@@ -202,7 +202,7 @@ jq -r '.api_key' /tmp/atlas-admin.json
 rm -f /tmp/atlas-admin.json
 ```
 
-Store the one-time key in your approved secret manager. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for variable descriptions, basic API operations, stop/restart behavior, backup and restore, and controlled staging guidance.
+Store the one-time key in your approved secret manager. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for variable descriptions, basic API operations, stop/restart behavior, backup and restore, and controlled staging guidance. The DigitalOcean App Platform staging contract is documented in [docs/DIGITALOCEAN_STAGING.md](docs/DIGITALOCEAN_STAGING.md).
 
 ## Run Atlas in Docker
 

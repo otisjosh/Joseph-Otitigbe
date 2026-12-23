@@ -150,7 +150,7 @@ jobs:
         value: 5m
 ```
 
-App Platform scheduled jobs use a cron expression and timezone in the app spec. Confirm the image registry, instance size, region, VPC connectivity, and secret wiring against the actual approved App Platform application before applying the spec. Run the job manually once in staging, inspect `webhook_retention_completed`, and confirm that the runtime service environment does not contain `ATLAS_MAINTENANCE_DATABASE_URL`, `ATLAS_MAINTENANCE_PASSWORD`, or bootstrap credentials.
+App Platform scheduled jobs use a cron expression and timezone in the app spec. Confirm the image registry, instance size, region, VPC connectivity, and secret wiring against the actual approved App Platform application before applying the spec. Run the job manually once in staging, inspect `webhook_retention_completed`, and confirm that the runtime service environment does not contain `ATLAS_MAINTENANCE_DATABASE_URL`, `ATLAS_MAINTENANCE_PASSWORD`, or bootstrap credentials. The complete staging contract, including the maintenance-only environment and validation checks, is in [DIGITALOCEAN_STAGING.md](DIGITALOCEAN_STAGING.md).
 
 ## Query and index design
 
