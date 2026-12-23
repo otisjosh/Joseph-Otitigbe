@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -297,5 +299,49 @@ func TestSafeHTTPErrorWriterDoesNotLogDiagnosticContents(t *testing.T) {
 	}
 	if bytes.Contains(output.Bytes(), []byte("highly-sensitive-token")) || bytes.Contains(output.Bytes(), []byte("Authorization")) {
 		t.Fatalf("HTTP diagnostic contents leaked: %s", output.String())
+	}
+}
+
+func TestLogWebhookRetentionCompletionIncludesBoundedOutcomeFields(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	logWebhookRetentionCompletion(logger, postgres.WebhookRetentionResult{
+		SucceededDeleted: 3,
+		FailedDeleted:    2,
+		Batches:          2,
+		Duration:         25 * time.Millisecond,
+		LimitReached:     true,
+	}, postgres.WebhookRetentionConfig{BatchSize: 1, MaxBatches: 2})
+
+	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("retention log lines = %d, want completion and limit warning: %q", len(lines), output.String())
+	}
+	var completion map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &completion); err != nil {
+		t.Fatalf("completion log is not JSON: %v", err)
+	}
+	want := map[string]any{
+		"msg":               "webhook_retention_completed",
+		"execution_count":   float64(1),
+		"outcome":           "success",
+		"limit_reached":     true,
+		"succeeded_deleted": float64(3),
+		"failed_deleted":    float64(2),
+		"total_deleted":     float64(5),
+		"batches":           float64(2),
+	}
+	for key, value := range want {
+		if completion[key] != value {
+			t.Errorf("completion[%q] = %#v, want %#v in %#v", key, completion[key], value, completion)
+		}
+	}
+	if !strings.Contains(output.String(), `"msg":"webhook_retention_batch_limit_reached"`) {
+		t.Fatalf("limit warning missing: %s", output.String())
+	}
+	for _, unsafe := range []string{"password", "postgres://", "secret"} {
+		if strings.Contains(output.String(), unsafe) {
+			t.Fatalf("retention log contains %q: %s", unsafe, output.String())
+		}
 	}
 }

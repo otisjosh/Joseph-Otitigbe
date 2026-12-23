@@ -55,6 +55,32 @@ func newServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
+func startMetricsServer(addr string, handler http.Handler, logger *slog.Logger) (func(), error) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: ATLAS_METRICS_ADDR could not be bound: %v", observability.ErrMetricsConfig, err)
+	}
+	server := newServer(addr, handler)
+	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		logger.Info("metrics_server_started")
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("metrics_server_failed")
+		}
+	}()
+	return func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+		}
+		<-done
+		logger.Info("metrics_server_stopped")
+	}, nil
+}
+
 func loadDatabaseURL(getenv func(string) string) (string, error) {
 	return loadDatabaseURLSetting(getenv, "DATABASE_URL")
 }
@@ -463,8 +489,15 @@ func webhookRetention(args []string) error {
 	if err != nil {
 		return err
 	}
-	logger := newJSONLogger(os.Stderr)
+	logWebhookRetentionCompletion(newJSONLogger(os.Stderr), result, config)
+	return nil
+}
+
+func logWebhookRetentionCompletion(logger *slog.Logger, result postgres.WebhookRetentionResult, config postgres.WebhookRetentionConfig) {
 	logger.Info("webhook_retention_completed",
+		slog.Int("execution_count", 1),
+		slog.String("outcome", "success"),
+		slog.Bool("limit_reached", result.LimitReached),
 		slog.Int64("succeeded_deleted", result.SucceededDeleted),
 		slog.Int64("failed_deleted", result.FailedDeleted),
 		slog.Int64("total_deleted", result.TotalDeleted()),
@@ -473,11 +506,13 @@ func webhookRetention(args []string) error {
 	)
 	if result.LimitReached {
 		logger.Warn("webhook_retention_batch_limit_reached",
+			slog.Int("execution_count", 1),
+			slog.String("outcome", "success"),
+			slog.Bool("limit_reached", true),
 			slog.Int("max_batches", config.MaxBatches),
 			slog.Int("batch_size", config.BatchSize),
 		)
 	}
-	return nil
 }
 
 func provisionDatabase(args []string) error {
@@ -553,6 +588,10 @@ func provisionDatabase(args []string) error {
 }
 
 func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookStore *postgres.WebhookStore, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor, clientIP auth.ClientIPResolver) http.Handler {
+	return routesWithMetrics(keyStore, recordStore, webhookStore, pinger, logger, limiter, auditor, clientIP, nil)
+}
+
+func routesWithMetrics(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookStore *postgres.WebhookStore, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor, clientIP auth.ClientIPResolver, metrics *observability.Metrics) http.Handler {
 	mux := http.NewServeMux()
 	recordHandler := records.NewHandler(recordStore)
 	keyHandler := auth.NewKeyHandler(auth.NewKeyManager(keyStore))
@@ -583,7 +622,7 @@ func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookSto
 	if limiter != nil {
 		handler = limiter.Middleware(handler)
 	}
-	return observability.RequestLogging(logger, handler)
+	return observability.RequestLoggingWithMetrics(logger, handler, metrics)
 }
 
 func runServer() error {
@@ -596,6 +635,10 @@ func runServer() error {
 		return err
 	}
 	poolConfig, err := loadDatabasePool(os.Getenv)
+	if err != nil {
+		return err
+	}
+	metricsConfig, err := observability.LoadMetricsConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -634,18 +677,30 @@ func runServer() error {
 	}
 
 	logger := newJSONLogger(os.Stderr)
-	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
-	webhookStore := postgres.NewWebhookStore(closer)
-	clientIP := httpsConfig.ClientIPResolver()
-	handler := security.Headers(httpsConfig, security.RequireHTTPS(httpsConfig, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor, clientIP)))
-	server := newServer(addr, handler)
-	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	var metricSet *observability.Metrics
+	if metricsConfig.Enabled() {
+		metricSet = observability.NewMetrics()
+		metricSet.RegisterDatabasePool(closer)
+	}
+	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
+	webhookStore := postgres.NewWebhookStore(closer)
+	if metricSet != nil {
+		metricSet.StartWebhookQueueCollector(shutdownCtx, webhookStore, metricsConfig.QueueRefreshInterval, logger)
+	}
+	clientIP := httpsConfig.ClientIPResolver()
+	handler := security.Headers(httpsConfig, security.RequireHTTPS(httpsConfig, routesWithMetrics(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor, clientIP, metricSet)))
+	server := newServer(addr, handler)
+	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 
 	worker, err := webhooks.NewWorkerWithConfig(webhookStore, logger, nil, workerConfig)
 	if err != nil {
 		return err
+	}
+	if metricSet != nil {
+		worker.SetMetrics(metricSet)
 	}
 	workerCtx, cancelWorker := context.WithCancel(shutdownCtx)
 	var workerGroup sync.WaitGroup
@@ -662,6 +717,16 @@ func runServer() error {
 		})
 	}
 	defer stopWorker()
+
+	if metricSet != nil {
+		stopMetrics, err := startMetricsServer(metricsConfig.Addr, metricSet.Handler(metricsConfig.Token), logger)
+		if err != nil {
+			stopWorker()
+			closer.Close()
+			return err
+		}
+		defer stopMetrics()
+	}
 
 	return serveHTTP(shutdownCtx, server, listener, func() {
 		stopWorker()
@@ -768,13 +833,13 @@ func main() {
 			logger := newJSONLogger(os.Stderr)
 			switch {
 			case postgres.IsSchemaCompatibilityError(err):
-				logger.Error("webhook_retention_schema_incompatible", slog.String("reason", err.Error()))
+				logger.Error("webhook_retention_schema_incompatible", slog.Int("execution_count", 1), slog.String("outcome", "failed"), slog.String("reason", err.Error()))
 			case postgres.IsTLSConfigError(err), postgres.IsPoolConfigError(err), postgres.IsWebhookRetentionConfigError(err):
-				logger.Error("webhook_retention_configuration_invalid", slog.String("reason", err.Error()))
+				logger.Error("webhook_retention_configuration_invalid", slog.Int("execution_count", 1), slog.String("outcome", "failed"), slog.String("reason", err.Error()))
 			case postgres.IsPrivilegeError(err):
-				logger.Error("webhook_retention_privileges_invalid")
+				logger.Error("webhook_retention_privileges_invalid", slog.Int("execution_count", 1), slog.String("outcome", "failed"))
 			default:
-				logger.Error("webhook_retention_failed")
+				logger.Error("webhook_retention_failed", slog.Int("execution_count", 1), slog.String("outcome", "failed"))
 			}
 			os.Exit(1)
 		}
@@ -835,6 +900,8 @@ func main() {
 			logger.Error("server_configuration_invalid", slog.String("reason", configErr.Error()))
 		case errors.As(err, &workerConfigErr):
 			logger.Error("server_configuration_invalid", slog.String("reason", workerConfigErr.Error()))
+		case observability.IsMetricsConfigError(err):
+			logger.Error("server_configuration_invalid", slog.String("reason", err.Error()))
 		case postgres.IsTLSConfigError(err) || postgres.IsPoolConfigError(err):
 			logger.Error("server_configuration_invalid", slog.String("reason", err.Error()))
 		case postgres.IsSchemaCompatibilityError(err):

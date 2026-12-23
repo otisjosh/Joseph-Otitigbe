@@ -54,6 +54,7 @@ func testLifecycleStore(jobs ...DeliveryJob) *shutdownStore {
 	return &shutdownStore{
 		fakeWorkerStore: &fakeWorkerStore{},
 		jobs:            jobs,
+		claimStarted:    make(chan struct{}),
 	}
 }
 

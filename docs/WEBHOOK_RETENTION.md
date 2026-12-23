@@ -33,7 +33,7 @@ The command:
 3. Verifies the connected identity has only the maintenance ACL.
 4. Deletes eligible rows in transactions of at most 500 rows per batch.
 5. Stops after `ATLAS_WEBHOOK_RETENTION_MAX_BATCHES` batches, or when no eligible rows remain.
-6. Emits `webhook_retention_completed` with `succeeded_deleted`, `failed_deleted`, `total_deleted`, `batches`, and `duration_ms`.
+6. Emits `webhook_retention_completed` with `execution_count`, `outcome`, `limit_reached`, `succeeded_deleted`, `failed_deleted`, `total_deleted`, `batches`, and `duration_ms`.
 7. Exits nonzero on configuration, TLS, schema, privilege, or database failure.
 
 A canceled execution rolls back its current transaction. Every earlier committed batch remains valid, and running the command again continues from the remaining eligible rows. Repeated executions therefore make progress without duplicate deletion.
@@ -54,7 +54,9 @@ The command logs operational events only. It does not log payloads, webhook secr
 | `ATLAS_DATABASE_CA_CERT` | with `verify-full` | PEM contents of the trusted PostgreSQL CA. |
 | `ATLAS_DB_POOL_*` | existing defaults | Shared pool policy. The maintenance process uses a small bounded pool. |
 
-A run that reaches the batch limit logs `webhook_retention_batch_limit_reached` but exits successfully. The next daily run continues the backlog. If the backlog consistently reaches the limit, raise `ATLAS_WEBHOOK_RETENTION_MAX_BATCHES` within its bound or run the command manually after reviewing database load. Do not raise its hard maximum to work around an operational problem.
+A run that reaches the batch limit logs `webhook_retention_batch_limit_reached` with `execution_count`, `outcome`, `limit_reached`, `max_batches`, and `batch_size` but exits successfully. The next daily run continues the backlog. If the backlog consistently reaches the limit, raise `ATLAS_WEBHOOK_RETENTION_MAX_BATCHES` within its bound or run the command manually after reviewing database load. Do not raise its hard maximum to work around an operational problem.
+
+Failure events (`webhook_retention_failed`, `webhook_retention_configuration_invalid`, `webhook_retention_privileges_invalid`, and `webhook_retention_schema_incompatible`) include `execution_count=1` and `outcome=failed`. See [OBSERVABILITY.md](OBSERVABILITY.md#maintenance-command) for log-based collection and the metrics that are not available from this short-lived process.
 
 ## Database maintenance role
 
