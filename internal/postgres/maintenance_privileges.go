@@ -98,6 +98,7 @@ func grantMaintenanceTablePrivileges(ctx context.Context, tx pgx.Tx, schemaName,
 	}
 	if ledgerExists {
 		for _, statement := range []string{
+			`REVOKE ALL PRIVILEGES ON TABLE ` + ledger + ` FROM PUBLIC`,
 			`REVOKE ALL PRIVILEGES ON TABLE ` + ledger + ` FROM ` + ident,
 			`GRANT SELECT ON TABLE ` + ledger + ` TO ` + ident,
 		} {
@@ -135,10 +136,103 @@ func revokeUnrelatedMaintenanceGrants(ctx context.Context, tx pgx.Tx, schemaName
 	return nil
 }
 
+type maintenanceRelationKey struct {
+	schema string
+	name   string
+}
+
+// verifyMaintenanceRelationPrivileges inspects explicit ACL entries on every
+// relation in every non-system schema. It deliberately reads catalog ACLs
+// rather than a fixed list of privileges so views, partitioned tables,
+// materialized views, foreign tables, sequences, and future relation kinds are
+// all covered.
+func verifyMaintenanceRelationPrivileges(ctx context.Context, queryer schemaQueryer, schemaName string) error {
+	expected := map[maintenanceRelationKey]map[string]bool{
+		{schemaName, "atlas_webhook_deliveries"}: {"SELECT": true, "DELETE": true},
+		{schemaName, "atlas_schema_migrations"}:  {"SELECT": true},
+	}
+	granted := make(map[maintenanceRelationKey]map[string]bool)
+	rows, err := queryer.Query(ctx, `SELECT n.nspname, c.relname, acl.privilege_type, acl.is_grantable,
+		CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL aclexplode(c.relacl) acl
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND acl.grantee IN (0, (SELECT oid FROM pg_roles WHERE rolname = current_user))
+ORDER BY n.nspname, c.relname, acl.privilege_type, acl.grantee`)
+	if err != nil {
+		return fmt.Errorf("inspect maintenance relation privileges: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var schema, relation, privilege, grantee string
+		var grantable bool
+		if err := rows.Scan(&schema, &relation, &privilege, &grantable, &grantee); err != nil {
+			return fmt.Errorf("scan maintenance relation privilege: %w", err)
+		}
+		key := maintenanceRelationKey{schema: schema, name: relation}
+		if grantee == "PUBLIC" {
+			return fmt.Errorf("%w: unexpected PUBLIC %s privilege on %s", ErrMaintenancePrivilegesExcessive, privilege, qualifiedRelation(schema, relation))
+		}
+		allowed, ok := expected[key]
+		if !ok {
+			return fmt.Errorf("%w: unexpected %s privilege on %s", ErrMaintenancePrivilegesExcessive, privilege, qualifiedRelation(schema, relation))
+		}
+		if !allowed[privilege] {
+			return fmt.Errorf("%w: unexpected %s privilege on %s", ErrMaintenancePrivilegesExcessive, privilege, qualifiedRelation(schema, relation))
+		}
+		if grantable {
+			return fmt.Errorf("%w: unexpected grant option on %s", ErrMaintenancePrivilegesExcessive, qualifiedRelation(schema, relation))
+		}
+		if granted[key] == nil {
+			granted[key] = make(map[string]bool)
+		}
+		granted[key][privilege] = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("inspect maintenance relation privileges: %w", err)
+	}
+	for key, privileges := range expected {
+		for privilege := range privileges {
+			if !granted[key][privilege] {
+				return fmt.Errorf("%w: missing %s on %s", ErrMaintenancePrivilegesInsufficient, privilege, qualifiedRelation(key.schema, key.name))
+			}
+		}
+	}
+
+	rows, err = queryer.Query(ctx, `SELECT n.nspname, c.relname, a.attname, acl.privilege_type,
+		CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL aclexplode(a.attacl) acl
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND a.attnum > 0 AND NOT a.attisdropped
+  AND acl.grantee IN (0, (SELECT oid FROM pg_roles WHERE rolname = current_user))
+ORDER BY n.nspname, c.relname, a.attname, acl.privilege_type, acl.grantee`)
+	if err != nil {
+		return fmt.Errorf("inspect maintenance column privileges: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var schema, relation, column, privilege, grantee string
+		if err := rows.Scan(&schema, &relation, &column, &privilege, &grantee); err != nil {
+			return fmt.Errorf("scan maintenance column privilege: %w", err)
+		}
+		return fmt.Errorf("%w: unexpected %s %s privilege on %s.%s", ErrMaintenancePrivilegesExcessive, grantee, privilege, qualifiedRelation(schema, relation), column)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("inspect maintenance column privileges: %w", err)
+	}
+	return nil
+}
+
 // VerifyMaintenancePrivileges verifies the exact least-privilege identity used
 // by the webhook-retention command. It rejects runtime, migration, and
 // administrative roles, memberships, schema/DDL authority, and access to any
-// table other than the delivery table and migration ledger.
+// relation or column other than the delivery table and migration ledger.
 func VerifyMaintenancePrivileges(ctx context.Context, pool *pgxpool.Pool, options MaintenancePrivilegeOptions) error {
 	if pool == nil {
 		return errors.New("database pool is required")
@@ -209,16 +303,37 @@ WHERE member.rolname = current_user`).Scan(&memberships); err != nil {
 	}
 
 	var ownedObjects int
+
 	if err := queryer.QueryRow(ctx, `SELECT count(*)
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = current_schema()
-  AND c.relkind IN ('r', 'S')
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
   AND pg_get_userbyid(c.relowner) = current_user`).Scan(&ownedObjects); err != nil {
 		return fmt.Errorf("inspect maintenance object ownership: %w", err)
 	}
 	if ownedObjects != 0 {
-		return fmt.Errorf("%w: role owns application tables or sequences", ErrMaintenancePrivilegesExcessive)
+		return fmt.Errorf("%w: role owns relations", ErrMaintenancePrivilegesExcessive)
+	}
+	var ownedSchemas int
+	if err := queryer.QueryRow(ctx, `SELECT count(*) FROM pg_namespace n
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)`).Scan(&ownedSchemas); err != nil {
+		return fmt.Errorf("inspect maintenance schema ownership: %w", err)
+	}
+	if ownedSchemas != 0 {
+		return fmt.Errorf("%w: role owns schemas", ErrMaintenancePrivilegesExcessive)
+	}
+	var schemasWithCreate int
+	if err := queryer.QueryRow(ctx, `SELECT count(*) FROM pg_namespace n
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND has_schema_privilege(current_user, n.oid, 'CREATE')`).Scan(&schemasWithCreate); err != nil {
+		return fmt.Errorf("inspect maintenance schema CREATE authority: %w", err)
+	}
+	if schemasWithCreate != 0 {
+		return fmt.Errorf("%w: role has CREATE on a schema", ErrMaintenancePrivilegesExcessive)
 	}
 
 	deliveries := qualifiedRelation(schemaName, "atlas_webhook_deliveries")
@@ -253,65 +368,8 @@ WHERE n.nspname = current_schema()
 		}
 	}
 
-	rows, err := queryer.Query(ctx, `SELECT c.relname
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = current_schema() AND c.relkind = 'r'
-ORDER BY c.relname`)
-	if err != nil {
-		return fmt.Errorf("inspect maintenance tables: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return fmt.Errorf("scan maintenance table: %w", err)
-		}
-		if name == "atlas_webhook_deliveries" || name == "atlas_schema_migrations" {
-			continue
-		}
-		relation := qualifiedRelation(schemaName, name)
-		for _, privilege := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} {
-			allowed, err := tablePrivilege(ctx, queryer, relation, privilege)
-			if err != nil {
-				return err
-			}
-			if allowed {
-				return fmt.Errorf("%w: unexpected %s on table %s", ErrMaintenancePrivilegesExcessive, privilege, name)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("inspect maintenance tables: %w", err)
-	}
-
-	rows, err = queryer.Query(ctx, `SELECT c.relname
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = current_schema() AND c.relkind = 'S'
-ORDER BY c.relname`)
-	if err != nil {
-		return fmt.Errorf("inspect maintenance sequences: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return fmt.Errorf("scan maintenance sequence: %w", err)
-		}
-		relation := qualifiedRelation(schemaName, name)
-		for _, privilege := range []string{"USAGE", "SELECT", "UPDATE"} {
-			allowed, err := sequencePrivilege(ctx, queryer, relation, privilege)
-			if err != nil {
-				return err
-			}
-			if allowed {
-				return fmt.Errorf("%w: unexpected %s on sequence %s", ErrMaintenancePrivilegesExcessive, privilege, name)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("inspect maintenance sequences: %w", err)
+	if err := verifyMaintenanceRelationPrivileges(ctx, queryer, schemaName); err != nil {
+		return err
 	}
 	return nil
 }

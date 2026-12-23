@@ -1432,3 +1432,88 @@ func TestMaintenancePrivilegeVerificationRejectsUnrelatedGrants(t *testing.T) {
 		t.Fatalf("ReconcileMaintenancePrivileges() with operator-owned table error = %v", err)
 	}
 }
+
+func TestMaintenancePrivilegeVerificationRejectsAllRelationKindsAndSchemas(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup []string
+		grant string
+	}{
+		{
+			name:  "view",
+			setup: []string{`CREATE VIEW maintenance_unrelated_view AS SELECT id FROM atlas_records`},
+			grant: `GRANT SELECT ON maintenance_unrelated_view TO %s`,
+		},
+		{
+			name:  "public view",
+			setup: []string{`CREATE VIEW maintenance_unrelated_view AS SELECT id FROM atlas_records`},
+			grant: `GRANT SELECT ON maintenance_unrelated_view TO PUBLIC`,
+		},
+		{
+			name:  "partitioned table",
+			setup: []string{`CREATE TABLE maintenance_unrelated_partitioned (id integer) PARTITION BY RANGE (id)`},
+			grant: `GRANT SELECT ON maintenance_unrelated_partitioned TO %s`,
+		},
+		{
+			name:  "materialized view",
+			setup: []string{`CREATE MATERIALIZED VIEW maintenance_unrelated_matview AS SELECT id FROM atlas_records WITH NO DATA`},
+			grant: `GRANT SELECT ON maintenance_unrelated_matview TO %s`,
+		},
+		{
+			name: "table in another schema",
+			setup: []string{
+				`CREATE SCHEMA maintenance_other_schema`,
+				`CREATE TABLE maintenance_other_schema.unrelated (id integer)`,
+			},
+			grant: `GRANT SELECT ON maintenance_other_schema.unrelated TO %s`,
+		},
+		{
+			name: "sequence in another schema",
+			setup: []string{
+				`CREATE SCHEMA maintenance_other_schema`,
+				`CREATE SEQUENCE maintenance_other_schema.unrelated_sequence`,
+			},
+			grant: `GRANT USAGE ON SEQUENCE maintenance_other_schema.unrelated_sequence TO %s`,
+		},
+		{
+			name:  "column grant",
+			setup: []string{},
+			grant: `GRANT SELECT (name) ON atlas_records TO %s`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newProvisionTestDatabase(t)
+			db.provision(t, ProvisionFresh, db.migPass, db.runPass)
+			db.migrate(t)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			databasePool, err := pgxpool.New(ctx, db.databaseURL)
+			if err != nil {
+				t.Fatalf("connect privilege test database: %v", err)
+			}
+			defer databasePool.Close()
+			role := quoteIdentifier(db.maintenance)
+			for _, statement := range tc.setup {
+				if _, err := databasePool.Exec(ctx, strings.ReplaceAll(statement, "%s", role)); err != nil {
+					t.Fatalf("apply test setup: %v", err)
+				}
+			}
+			if _, err := databasePool.Exec(ctx, strings.ReplaceAll(tc.grant, "%s", role)); err != nil {
+				t.Fatalf("grant test privilege: %v", err)
+			}
+
+			maintenancePool, err := pgxpool.New(ctx, db.maintenanceURL())
+			if err != nil {
+				t.Fatalf("connect maintenance database: %v", err)
+			}
+			defer maintenancePool.Close()
+			err = VerifyMaintenancePrivileges(ctx, maintenancePool, MaintenancePrivilegeOptions{Role: db.maintenance, Database: db.databaseName})
+			if !errors.Is(err, ErrMaintenancePrivilegesExcessive) {
+				t.Fatalf("VerifyMaintenancePrivileges() error = %v, want ErrMaintenancePrivilegesExcessive", err)
+			}
+		})
+	}
+}
