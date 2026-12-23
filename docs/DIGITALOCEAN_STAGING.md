@@ -46,7 +46,8 @@ validated without implying that a resource exists.
 - A Managed PostgreSQL **Standard Edition, PostgreSQL 16** cluster in that VPC.
 - A database named `atlas`.
 - The cluster CA certificate downloaded from the DigitalOcean control panel.
-- A DOCR repository and an Atlas image pushed by digest.
+- A DOCR repository and an Atlas image digest published by the
+  `Publish Atlas Image` workflow.
 - An App Platform account and a staging hostname.
 - An approved secret store for the four database role credentials and CA PEM.
 - A reviewed `app.staging.yaml` generated from the example; do not edit the
@@ -127,11 +128,71 @@ The app spec sets `ATLAS_DB_POOL_MAX_CONN_IDLE_TIME=2m` as a conservative value
 below DigitalOcean's VPC NAT idle expiration. Confirm the observed timeout in
 staging before increasing it.
 
-## DOCR and immutable image deployment
+## DOCR image publishing and digest promotion
 
-Build and push the Atlas image to DOCR, then record the digest. The app spec must
-use `registry_type: DOCR`, a repository, and a `sha256:` digest. Do not use a
-mutable tag such as `latest`; the validation test rejects any tag.
+The `Publish Atlas Image` workflow (`.github/workflows/publish-image.yml`) is the
+supported image-publishing path for staging and production. It runs after the
+`Go CI` workflow completes and only when all of these are true:
+
+- The triggering run concluded successfully.
+- The triggering event was a push, not a pull request.
+- The head branch is `main`.
+- The head repository is this repository, not a fork.
+
+The workflow checks out the exact `github.event.workflow_run.head_sha` validated
+by Go CI, builds the repository `Dockerfile` once, pushes the image to DOCR with
+the full Git commit SHA as its tag, captures the registry SHA-256 digest, and
+validates the digest before reporting it. The digest is the authoritative
+deployment reference; the Git-SHA tag is only a convenience tag. Pull requests,
+forks, and feature branches cannot publish.
+
+### Required repository configuration
+
+Configure these in GitHub repository settings. Do not commit their values.
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `DIGITALOCEAN_ACCESS_TOKEN` | Actions secret | Authenticates `doctl registry login`; use a dedicated token with DOCR write access. |
+| `DOCR_REGISTRY_NAME` | Actions variable | DigitalOcean registry name, for example `atlas-staging`. |
+| `DOCR_REPOSITORY` | Actions variable | Repository inside the registry, for example `atlas`. |
+
+The registry host is fixed to `registry.digitalocean.com`. The workflow requests
+a 900-second registry credential, logs out when finished, and never passes
+credentials into Docker build arguments or image layers.
+
+### Retrieve the published digest
+
+Open the successful `Publish Atlas Image` run. The job summary contains the Git
+commit, registry, repository, tag, digest, and immutable image reference.
+Download the `atlas-image-digest-<run-id>-<run-attempt>` artifact; its
+`atlas-image-digest.json` contains the same fields. The immutable reference has
+this shape:
+
+```text
+registry.digitalocean.com/<DOCR_REGISTRY_NAME>/<DOCR_REPOSITORY>@sha256:<digest>
+```
+
+Do not use a tag, including the Git-SHA tag, as a deployment reference.
+
+### Update the staging spec
+
+1. Copy the digest from the job summary or artifact.
+2. In a reviewed `app.staging.yaml` rendered from
+   `deploy/digitalocean/app.staging.yaml.example`, set the `image.digest` value
+   in the `atlas` service, the `migrate` job, and the `webhook-retention` job to
+   that same digest.
+3. Keep `registry_type: DOCR` and the repository aligned with the published
+   image. Do not add a mutable `tag`.
+4. Validate the digest and immutable reference:
+
+   ```sh
+   sh deploy/digitalocean/validate-image-digest.sh \
+     "sha256:<digest>" \
+     "registry.digitalocean.com/<registry>/<repository>@sha256:<digest>"
+   ```
+
+5. Run `doctl apps spec validate --schema-only app.staging.yaml` and
+   `go test -count=1 ./deploy/...` before submitting the reviewed spec.
 
 All three components must use the same digest:
 
@@ -141,6 +202,19 @@ All three components must use the same digest:
 
 App Platform does not automatically update a digest-based deployment when a new
 image is pushed. Promotion is an explicit reviewed action.
+
+### Production promotion and rollback
+
+- A staging deployment must use the exact digest published by CI.
+- Production promotion must reuse the exact digest already validated in
+  staging. Do not rebuild the image for production.
+- Production deployment requires a separate explicit approval and separate
+  production credentials. This repository does not automatically deploy.
+- Use a separately reviewed production configuration with the same immutable
+  digest; this repository does not include an automatically deployed production
+  App Spec.
+- Record each known-good digest in the deployment runbook. Rollback must use a
+  previously recorded, known-good digest, not a rebuild or a mutable tag.
 
 ## Environment-variable and secret separation
 
@@ -189,7 +263,8 @@ credentials out of the web service and the steady-state app spec.
 1. Create the staging VPC, Managed PostgreSQL cluster, and `atlas` database.
 2. Download the Standard Edition CA certificate and store the PEM in the secret
    manager.
-3. Push the reviewed image to DOCR and record its digest.
+3. Use the digest published by the `Publish Atlas Image` workflow for the
+   reviewed commit. Do not build or push an ad hoc image for staging.
 4. Create the App Platform app with a temporary VPC-connected bootstrap job, or
    run the bootstrap from an approved VPC-connected operator host.
 5. Run the existing `provision` command as `doadmin`:
@@ -296,6 +371,11 @@ The Go contract test parses the YAML independently and checks:
 - No App Platform database attachment, public metrics listener, or trusted proxy
   CIDR configuration.
 
+The same test suite parses `.github/workflows/publish-image.yml` and verifies
+that it is restricted to successful `main` pushes, checks out the validated SHA,
+pins actions to full commit SHAs, builds once, uses a short-lived registry
+login, validates the captured digest, and does not expose credentials.
+
 A rendered spec must replace the placeholders before deployment. Do not validate
 a spec containing real secrets in a public CI log.
 
@@ -316,6 +396,9 @@ a spec containing real secrets in a public CI log.
 
 These cannot be completed by repository tests alone:
 
+- A real `Publish Atlas Image` run with the configured DOCR secret and repository
+  variables, including the actual registry push and digest capture.
+- The separate production approval and promotion path.
 - `doctl apps spec validate` with an authenticated account.
 - App Platform creation and deployment with a real DOCR digest.
 - Real `doadmin` provisioning and ownership transfer.

@@ -25,6 +25,30 @@ For the DigitalOcean App Platform staging contract, including VPC networking, Ma
 - `jq` for the examples that read JSON.
 - `openssl` to generate four database passwords.
 
+## CI image publishing
+
+The `Publish Atlas Image` workflow (`.github/workflows/publish-image.yml`) runs
+only after the `Go CI` workflow succeeds for a push to `main`. It checks out the
+exact validated commit, builds the repository `Dockerfile` once, pushes the image
+to DOCR tagged with the full Git commit SHA, and records the immutable SHA-256
+digest. It does not deploy, and it cannot run for pull requests, forks, or
+feature branches.
+
+Required repository configuration:
+
+| Name | Kind | Purpose |
+| --- | --- | --- |
+| `DIGITALOCEAN_ACCESS_TOKEN` | Actions secret | Authenticates the short-lived DOCR registry login. |
+| `DOCR_REGISTRY_NAME` | Actions variable | DigitalOcean registry name. |
+| `DOCR_REPOSITORY` | Actions variable | Repository inside the registry. |
+
+The job summary and the `atlas-image-digest-<run-id>-<run-attempt>` artifact
+contain the Git commit, registry, repository, tag, digest, and immutable image
+reference. Use that digest in the reviewed staging spec; production promotion
+must reuse the same digest and requires separate explicit approval. See
+[DIGITALOCEAN_STAGING.md](DIGITALOCEAN_STAGING.md#docr-image-publishing-and-digest-promotion)
+for the full promotion and rollback procedure.
+
 ## Configure the stack
 
 From the repository root:
