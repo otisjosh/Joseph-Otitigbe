@@ -24,21 +24,26 @@ const (
 	// LatestSchemaVersion is the newest migration embedded in this binary.
 	LatestSchemaVersion int64 = 17
 
-	// MaxCompatibleSchemaVersion is the newest schema this binary was built and
-	// tested to run against. It may be newer than LatestSchemaVersion: such a
-	// binary can serve reads/writes against the newer schema but must not run
-	// atlas migrate, because it does not embed that migration's SQL.
+	// MinCompatibleSchemaVersion and MaxCompatibleSchemaVersion are the
+	// compile-time schema range this binary was built and tested against. They
+	// are deliberately constants: no environment setting or mutable package
+	// state can widen the range at runtime. The maximum may be newer than
+	// LatestSchemaVersion, in which case the application may serve against the
+	// newer schema but atlas migrate must still reject it because this binary
+	// does not embed that migration's SQL.
+	MinCompatibleSchemaVersion int64 = 17
 	MaxCompatibleSchemaVersion int64 = 18
 )
 
-// CurrentSchemaCompatibility is the compile-time schema range this binary was
-// built and tested against. It is deliberately not environment-configurable.
-// The maximum may name a schema that is newer than this binary's embedded
-// migrations; application startup may accept it only after the migration
-// history has been validated as contiguous.
-var CurrentSchemaCompatibility = SchemaCompatibility{
-	Minimum: LatestSchemaVersion,
-	Maximum: MaxCompatibleSchemaVersion,
+// CurrentSchemaCompatibility returns the immutable compile-time schema range.
+// The maximum may name a schema newer than this binary's embedded migrations;
+// application startup may accept it only after validating a contiguous
+// migration history.
+func CurrentSchemaCompatibility() SchemaCompatibility {
+	return SchemaCompatibility{
+		Minimum: MinCompatibleSchemaVersion,
+		Maximum: MaxCompatibleSchemaVersion,
+	}
 }
 
 var (
@@ -427,9 +432,13 @@ func validateApplicationSchemaHistoryForMigrations(state SchemaState, compatibil
 }
 
 func VerifySchema(ctx context.Context, pool *pgxpool.Pool) error {
-	return VerifySchemaCompatibility(ctx, pool, CurrentSchemaCompatibility)
+	return VerifySchemaCompatibility(ctx, pool, CurrentSchemaCompatibility())
 }
 
+// VerifySchemaCompatibility validates an explicit compatibility range for
+// tests and callers that need to inspect a proposed policy. Production
+// application startup uses VerifySchema, which always reads the immutable
+// compile-time policy.
 func VerifySchemaCompatibility(ctx context.Context, pool *pgxpool.Pool, compatibility SchemaCompatibility) error {
 	if err := validateSchemaCompatibility(compatibility); err != nil {
 		return err

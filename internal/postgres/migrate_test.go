@@ -15,11 +15,34 @@ func TestLatestSchemaVersionMatchesMigrationList(t *testing.T) {
 	if LatestSchemaVersion != last {
 		t.Fatalf("LatestSchemaVersion = %d, want %d", LatestSchemaVersion, last)
 	}
-	if CurrentSchemaCompatibility.Minimum != last {
-		t.Fatalf("CurrentSchemaCompatibility.Minimum = %d, want %d", CurrentSchemaCompatibility.Minimum, last)
+	compatibility := CurrentSchemaCompatibility()
+	if compatibility.Minimum != MinCompatibleSchemaVersion {
+		t.Fatalf("compatibility minimum = %d, want %d", compatibility.Minimum, MinCompatibleSchemaVersion)
 	}
-	if CurrentSchemaCompatibility.Maximum < last {
-		t.Fatalf("CurrentSchemaCompatibility.Maximum = %d, want at least %d", CurrentSchemaCompatibility.Maximum, last)
+	if compatibility.Minimum != last {
+		t.Fatalf("compatibility minimum = %d, want %d", compatibility.Minimum, last)
+	}
+	if compatibility.Maximum != MaxCompatibleSchemaVersion {
+		t.Fatalf("compatibility maximum = %d, want %d", compatibility.Maximum, MaxCompatibleSchemaVersion)
+	}
+	if compatibility.Maximum < last {
+		t.Fatalf("compatibility maximum = %d, want at least %d", compatibility.Maximum, last)
+	}
+	if compatibility.Minimum > compatibility.Maximum {
+		t.Fatalf("compatibility range is inverted: %+v", compatibility)
+	}
+}
+
+func TestCurrentSchemaCompatibilityReturnsIndependentValue(t *testing.T) {
+	first := CurrentSchemaCompatibility()
+	first.Minimum = 0
+	first.Maximum = 100
+	second := CurrentSchemaCompatibility()
+	if second.Minimum != MinCompatibleSchemaVersion || second.Maximum != MaxCompatibleSchemaVersion {
+		t.Fatalf("compatibility policy was mutated: got %+v, want %+v", second, SchemaCompatibility{
+			Minimum: MinCompatibleSchemaVersion,
+			Maximum: MaxCompatibleSchemaVersion,
+		})
 	}
 }
 

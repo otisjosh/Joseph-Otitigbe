@@ -17,13 +17,19 @@ variable.
 
 ```go
 LatestSchemaVersion          = 17
+MinCompatibleSchemaVersion   = 17
 MaxCompatibleSchemaVersion   = 18
 
-CurrentSchemaCompatibility = SchemaCompatibility{
-    Minimum: 17,
-    Maximum: 18,
+func CurrentSchemaCompatibility() SchemaCompatibility {
+    return SchemaCompatibility{
+        Minimum: MinCompatibleSchemaVersion,
+        Maximum: MaxCompatibleSchemaVersion,
+    }
 }
 ```
+
+The bounds are constants, and the accessor returns a value rather than shared
+mutable state. Callers cannot widen the policy by changing the returned value.
 
 This is a compatibility window for a binary whose newest embedded migration is
 17. It can serve requests against schema 17 or schema 18. It cannot run
@@ -129,10 +135,12 @@ Current state: application A has schema 17.
    new cluster and re-point Atlas.
 
 The repository includes a binary-level integration test that builds an actual
-A′ binary with migrations through 17 and an actual B binary with migration 18.
-It applies 18, starts A′ against the schema-18 database, and serves `/healthz`,
-`/readyz`, and an unauthenticated-route rejection. It also proves A′'s migrator
-refuses schema 18 without changing the ledger.
+A′ binary with migrations through 17 and an actual B binary with a test-only
+additive migration 18. It verifies that B creates the migration-18 probe table
+and records version 18, starts A′ against the changed schema, and serves
+`/healthz`, `/readyz`, and an unauthenticated-route rejection. It also proves
+A′'s migrator refuses schema 18 without changing the ledger and that B's migrator
+is a no-op on the already-migrated schema.
 
 ## Operational rules
 

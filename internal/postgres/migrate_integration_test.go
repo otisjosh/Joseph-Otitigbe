@@ -454,7 +454,7 @@ func TestSchemaVerificationPolicy(t *testing.T) {
 		if _, err := Migrate(ctx, pool, DefaultMigrationOptions()); err != nil {
 			t.Fatalf("Migrate() error = %v", err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES ($1)`, CurrentSchemaCompatibility.Maximum); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES ($1)`, CurrentSchemaCompatibility().Maximum); err != nil {
 			t.Fatalf("insert compatible future migration version: %v", err)
 		}
 		if err := VerifySchema(ctx, pool); err != nil {
@@ -479,7 +479,7 @@ func TestSchemaVerificationPolicy(t *testing.T) {
 		if _, err := Migrate(ctx, pool, DefaultMigrationOptions()); err != nil {
 			t.Fatalf("Migrate() error = %v", err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES ($1)`, CurrentSchemaCompatibility.Maximum+1); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES ($1)`, CurrentSchemaCompatibility().Maximum+1); err != nil {
 			t.Fatalf("insert newer migration version: %v", err)
 		}
 		if err := VerifySchema(ctx, pool); !errors.Is(err, ErrSchemaTooNew) {

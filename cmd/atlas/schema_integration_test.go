@@ -236,7 +236,7 @@ func TestOpenDatabaseURLRejectsNewerSchema(t *testing.T) {
 		pool.Close()
 		t.Fatalf("migrate application-test schema: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES ($1)`, postgres.CurrentSchemaCompatibility.Maximum+1); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO atlas_schema_migrations (version) VALUES ($1)`, postgres.CurrentSchemaCompatibility().Maximum+1); err != nil {
 		pool.Close()
 		t.Fatalf("insert newer schema version: %v", err)
 	}
