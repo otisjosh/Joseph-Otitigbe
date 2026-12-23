@@ -61,7 +61,15 @@ func mainSchemaURL(t *testing.T) string {
 		"GRANT USAGE ON SCHEMA " + quotedSchema + " TO " + pgx.Identifier{runtimeRole}.Sanitize(),
 	}
 	if maintenanceExists {
-		statements = append(statements, "GRANT USAGE ON SCHEMA "+quotedSchema+" TO "+pgx.Identifier{maintenanceRole}.Sanitize())
+		// CI provisions the public schema before running package tests. Isolate the
+		// per-test schema from that baseline so the maintenance command verifies only
+		// the schema under test.
+		maintenance := pgx.Identifier{maintenanceRole}.Sanitize()
+		statements = append(statements,
+			"GRANT USAGE ON SCHEMA "+quotedSchema+" TO "+maintenance,
+			"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM "+maintenance,
+			"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM "+maintenance,
+		)
 	}
 	for _, statement := range statements {
 		if _, err := root.Exec(ctx, statement); err != nil {
