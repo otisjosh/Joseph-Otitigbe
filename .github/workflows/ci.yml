@@ -65,6 +65,8 @@ jobs:
         with:
           go-version: "1.26.12"
           cache: true
+      - name: Validate DigitalOcean App Spec contract
+        run: go test -count=1 ./deploy/...
       - name: Provision least-privilege database roles
         run: |
           PGPASSWORD= psql -h localhost -U postgres -d atlas_test -v ON_ERROR_STOP=1 <<'SQL'
@@ -90,7 +92,7 @@ jobs:
       - name: Test with coverage
         run: go test -cover -count=1 ./cmd/... ./internal/...
       - name: Vet
-        run: go vet ./cmd/... ./internal/...
+        run: go vet ./cmd/... ./internal/... ./deploy/...
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
       - name: Scan Go dependencies

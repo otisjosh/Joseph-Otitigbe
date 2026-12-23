@@ -98,59 +98,11 @@ For local-only PostgreSQL on the private Compose network, `ATLAS_DATABASE_SSL_MO
 
 ## DigitalOcean App Platform schedule
 
-Do not create or change DigitalOcean resources as part of this repository change. In the approved App Platform application, add a **scheduled job** component using the same reviewed Atlas image as the runtime. A daily schedule is:
+Do not create or change DigitalOcean resources as part of this repository change. The canonical App Platform contract is [`deploy/digitalocean/app.staging.yaml.example`](../deploy/digitalocean/app.staging.yaml.example). It defines `webhook-retention` as a `SCHEDULED` job with `run_command: /atlas webhook-retention`, the daily cron `0 3 * * *` in UTC, and maintenance-role credentials only.
 
-```yaml
-jobs:
-  - name: webhook-retention
-    kind: SCHEDULED
-    image:
-      registry_type: DOCR
-      registry: registry.digitalocean.com
-      repository: <approved-registry>/<approved-atlas-image>
-      tag: <approved-tag>
-    run_command: /atlas webhook-retention
-    instance_count: 1
-    instance_size_slug: <approved-small-job-size>
-    schedule:
-      cron: "0 3 * * *"
-      time_zone: UTC
-    envs:
-      - key: ATLAS_MAINTENANCE_DATABASE_URL
-        scope: RUN_TIME
-        type: SECRET
-        value: <maintenance-role-url>
-      - key: ATLAS_MAINTENANCE_ROLE
-        scope: RUN_TIME
-        type: GENERAL
-        value: atlas_maintenance
-      - key: ATLAS_DATABASE_NAME
-        scope: RUN_TIME
-        type: GENERAL
-        value: <database-name>
-      - key: ATLAS_DATABASE_SSL_MODE
-        scope: RUN_TIME
-        type: GENERAL
-        value: verify-full
-      - key: ATLAS_DATABASE_CA_CERT
-        scope: RUN_TIME
-        type: SECRET
-        value: <postgres-ca-pem>
-      - key: ATLAS_WEBHOOK_RETENTION_BATCH_SIZE
-        scope: RUN_TIME
-        type: GENERAL
-        value: "500"
-      - key: ATLAS_WEBHOOK_RETENTION_MAX_BATCHES
-        scope: RUN_TIME
-        type: GENERAL
-        value: "100"
-      - key: ATLAS_WEBHOOK_RETENTION_TIMEOUT
-        scope: RUN_TIME
-        type: GENERAL
-        value: 5m
-```
+The job must use the same immutable `sha256:` image digest as the `atlas` web service and the `migrate` job. Do not use a mutable image tag or a separate image reference for the retention job. See [DIGITALOCEAN_STAGING.md](DIGITALOCEAN_STAGING.md) for the complete staging contract, including the maintenance-only environment, encrypted PostgreSQL CA certificate, and validation checks.
 
-App Platform scheduled jobs use a cron expression and timezone in the app spec. Confirm the image registry, instance size, region, VPC connectivity, and secret wiring against the actual approved App Platform application before applying the spec. Run the job manually once in staging, inspect `webhook_retention_completed`, and confirm that the runtime service environment does not contain `ATLAS_MAINTENANCE_DATABASE_URL`, `ATLAS_MAINTENANCE_PASSWORD`, or bootstrap credentials.
+Run the job once in staging, inspect `webhook_retention_completed`, and confirm that the runtime service environment does not contain `ATLAS_MAINTENANCE_DATABASE_URL`, `ATLAS_MAINTENANCE_PASSWORD`, or bootstrap credentials.
 
 ## Query and index design
 

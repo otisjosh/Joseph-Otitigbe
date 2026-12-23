@@ -2,6 +2,8 @@
 
 This guide runs Atlas and PostgreSQL as a four-service core Docker Compose stack, including one-shot provisioning and migration services, with an opt-in maintenance-profile service for webhook retention. It is intended for local development and a single-host controlled staging deployment, not for multi-region or high-availability production.
 
+For the DigitalOcean App Platform staging contract, including VPC networking, Managed PostgreSQL TLS, DOCR digest deployments, and role-separated jobs, see [DIGITALOCEAN_STAGING.md](DIGITALOCEAN_STAGING.md).
+
 ## Architecture
 
 - `postgres` runs the pinned PostgreSQL 16 Alpine image with a named volume at `/var/lib/postgresql/data`.

@@ -1,0 +1,331 @@
+# Atlas DigitalOcean App Platform staging contract.
+#
+# Replace every placeholder before submitting this spec. The zero UUID, example
+# hostname, example DOCR repository, and all-zero digest are intentionally not
+# deployable resources. Never commit real database URLs, passwords, API keys,
+# or a production CA certificate.
+#
+# App Platform health checks are defined here. The image's Docker HEALTHCHECK is
+# not used as the App Platform health-check contract.
+name: atlas-staging
+region: nyc
+
+# App Platform apps in nyc can only directly join VPCs in nyc1.
+vpc:
+  id: 00000000-0000-0000-0000-000000000000
+
+alerts:
+  - rule: DEPLOYMENT_FAILED
+
+domains:
+  - domain: atlas-staging.example.com
+    type: PRIMARY
+    zone: example.com
+    minimum_tls_version: "1.2"
+
+ingress:
+  rules:
+    - component:
+        name: atlas
+      match:
+        path:
+          prefix: /
+
+services:
+  - name: atlas
+    image:
+      registry_type: DOCR
+      repository: atlas-staging/atlas
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    http_port: 8080
+    protocol: HTTP
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    health_check:
+      http_path: /readyz
+      port: 8080
+      initial_delay_seconds: 10
+      period_seconds: 10
+      timeout_seconds: 3
+      success_threshold: 1
+      failure_threshold: 3
+    liveness_health_check:
+      http_path: /healthz
+      port: 8080
+      initial_delay_seconds: 10
+      period_seconds: 10
+      timeout_seconds: 3
+      success_threshold: 1
+      failure_threshold: 3
+    termination:
+      drain_seconds: 15
+      grace_period_seconds: 30
+    envs:
+      # Runtime role only. Migration, maintenance, and bootstrap credentials
+      # must not be present in this component.
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+        value: <runtime-role-database-url>
+      - key: ATLAS_DATABASE_SSL_MODE
+        scope: RUN_TIME
+        type: GENERAL
+        value: verify-full
+      - key: ATLAS_DATABASE_CA_CERT
+        scope: RUN_TIME
+        type: SECRET
+        value: <postgres-ca-pem>
+      - key: ATLAS_DATABASE_NAME
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas
+      - key: ATLAS_RUNTIME_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_runtime
+      - key: ATLAS_MIGRATION_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_migrator
+      - key: ATLAS_BOOTSTRAP_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: doadmin
+      - key: ATLAS_MAINTENANCE_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_maintenance
+      - key: ATLAS_ADDR
+        scope: RUN_TIME
+        type: GENERAL
+        value: 0.0.0.0:8080
+      # Do not enable HTTPS enforcement or set trusted proxy CIDRs until App
+      # Platform's X-Forwarded-Proto and client-IP behavior is verified.
+      - key: ATLAS_REQUIRE_HTTPS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "false"
+      - key: ATLAS_MAX_CONCURRENT_REQUESTS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "256"
+      - key: ATLAS_RATE_LIMIT_PER_KEY
+        scope: RUN_TIME
+        type: GENERAL
+        value: "120"
+      - key: ATLAS_RATE_LIMIT_PER_IP
+        scope: RUN_TIME
+        type: GENERAL
+        value: "600"
+      - key: ATLAS_RATE_LIMIT_WINDOW
+        scope: RUN_TIME
+        type: GENERAL
+        value: 1m
+      - key: ATLAS_RATE_LIMIT_MAX_CLIENTS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "10000"
+      - key: ATLAS_DB_POOL_MAX_CONNS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "5"
+      - key: ATLAS_DB_POOL_MIN_CONNS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "0"
+      - key: ATLAS_DB_POOL_MAX_CONN_LIFETIME
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30m
+      # Keep this below the DigitalOcean VPC NAT idle timeout. Confirm the
+      # observed timeout in staging before increasing it.
+      - key: ATLAS_DB_POOL_MAX_CONN_IDLE_TIME
+        scope: RUN_TIME
+        type: GENERAL
+        value: 2m
+      - key: ATLAS_DB_POOL_HEALTH_CHECK_PERIOD
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30s
+      - key: ATLAS_DB_CONNECT_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 5s
+      - key: ATLAS_WEBHOOK_POLL_INTERVAL
+        scope: RUN_TIME
+        type: GENERAL
+        value: 1s
+      - key: ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 10s
+      - key: ATLAS_WEBHOOK_LEASE_DURATION
+        scope: RUN_TIME
+        type: GENERAL
+        value: 5m
+
+jobs:
+  # PRE_DEPLOY runs before the web service. Do not assume ordering between
+  # multiple pre-deploy jobs. Provisioning is a separate one-time operation.
+  - name: migrate
+    kind: PRE_DEPLOY
+    image:
+      registry_type: DOCR
+      repository: atlas-staging/atlas
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    run_command: /atlas migrate
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-0.5gb
+    envs:
+      - key: ATLAS_MIGRATION_DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+        value: <migration-role-database-url>
+      - key: ATLAS_DATABASE_SSL_MODE
+        scope: RUN_TIME
+        type: GENERAL
+        value: verify-full
+      - key: ATLAS_DATABASE_CA_CERT
+        scope: RUN_TIME
+        type: SECRET
+        value: <postgres-ca-pem>
+      - key: ATLAS_DATABASE_NAME
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas
+      - key: ATLAS_MIGRATION_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_migrator
+      - key: ATLAS_RUNTIME_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_runtime
+      - key: ATLAS_BOOTSTRAP_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: doadmin
+      - key: ATLAS_MAINTENANCE_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_maintenance
+      - key: ATLAS_MIGRATION_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 10m
+      - key: ATLAS_MIGRATION_LOCK_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30s
+      - key: ATLAS_MIGRATION_STATEMENT_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 10m
+      - key: ATLAS_DB_POOL_MAX_CONNS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "5"
+      - key: ATLAS_DB_POOL_MIN_CONNS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "0"
+      - key: ATLAS_DB_POOL_MAX_CONN_LIFETIME
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30m
+      - key: ATLAS_DB_POOL_MAX_CONN_IDLE_TIME
+        scope: RUN_TIME
+        type: GENERAL
+        value: 2m
+      - key: ATLAS_DB_POOL_HEALTH_CHECK_PERIOD
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30s
+      - key: ATLAS_DB_CONNECT_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 5s
+
+  # Scheduled maintenance uses only the maintenance role. The web service and
+  # migration job never receive ATLAS_MAINTENANCE_DATABASE_URL.
+  - name: webhook-retention
+    kind: SCHEDULED
+    schedule:
+      cron: "0 3 * * *"
+      time_zone: UTC
+    image:
+      registry_type: DOCR
+      repository: atlas-staging/atlas
+      digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    run_command: /atlas webhook-retention
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-0.5gb
+    envs:
+      - key: ATLAS_MAINTENANCE_DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+        value: <maintenance-role-database-url>
+      - key: ATLAS_DATABASE_SSL_MODE
+        scope: RUN_TIME
+        type: GENERAL
+        value: verify-full
+      - key: ATLAS_DATABASE_CA_CERT
+        scope: RUN_TIME
+        type: SECRET
+        value: <postgres-ca-pem>
+      - key: ATLAS_DATABASE_NAME
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas
+      - key: ATLAS_MAINTENANCE_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_maintenance
+      - key: ATLAS_RUNTIME_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_runtime
+      - key: ATLAS_MIGRATION_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: atlas_migrator
+      - key: ATLAS_BOOTSTRAP_ROLE
+        scope: RUN_TIME
+        type: GENERAL
+        value: doadmin
+      - key: ATLAS_WEBHOOK_RETENTION_BATCH_SIZE
+        scope: RUN_TIME
+        type: GENERAL
+        value: "500"
+      - key: ATLAS_WEBHOOK_RETENTION_MAX_BATCHES
+        scope: RUN_TIME
+        type: GENERAL
+        value: "100"
+      - key: ATLAS_WEBHOOK_RETENTION_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 5m
+      - key: ATLAS_DB_POOL_MAX_CONNS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "5"
+      - key: ATLAS_DB_POOL_MIN_CONNS
+        scope: RUN_TIME
+        type: GENERAL
+        value: "0"
+      - key: ATLAS_DB_POOL_MAX_CONN_LIFETIME
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30m
+      - key: ATLAS_DB_POOL_MAX_CONN_IDLE_TIME
+        scope: RUN_TIME
+        type: GENERAL
+        value: 2m
+      - key: ATLAS_DB_POOL_HEALTH_CHECK_PERIOD
+        scope: RUN_TIME
+        type: GENERAL
+        value: 30s
+      - key: ATLAS_DB_CONNECT_TIMEOUT
+        scope: RUN_TIME
+        type: GENERAL
+        value: 5s
