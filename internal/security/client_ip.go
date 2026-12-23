@@ -109,9 +109,11 @@ func (r *ClientIPResolver) Resolve(req *http.Request) ClientIP {
 	if len(values) == 0 {
 		return clientIPFromAddr(peer)
 	}
+	if forwardedForHeaderBytes(values) > maxForwardedForHeaderBytes {
+		return clientIPFromAddr(peer)
+	}
 
 	entries := 0
-	bytesInspected := 0
 	for valueIndex := len(values) - 1; valueIndex >= 0; valueIndex-- {
 		value := values[valueIndex]
 		for {
@@ -128,8 +130,7 @@ func (r *ClientIPResolver) Resolve(req *http.Request) ClientIP {
 				return clientIPFromAddr(peer)
 			}
 			entries++
-			bytesInspected += len(token) + 1
-			if entries > maxForwardedForEntries || bytesInspected > maxForwardedForHeaderBytes {
+			if entries > maxForwardedForEntries {
 				return clientIPFromAddr(peer)
 			}
 			addr, ok := parseAddress(token)
@@ -145,6 +146,19 @@ func (r *ClientIPResolver) Resolve(req *http.Request) ClientIP {
 		}
 	}
 	return clientIPFromAddr(peer)
+}
+
+// forwardedForHeaderBytes returns the aggregate raw size of all X-Forwarded-For
+// field values, counting one separator between adjacent header fields.
+func forwardedForHeaderBytes(values []string) int {
+	total := 0
+	for index, value := range values {
+		if index > 0 {
+			total++
+		}
+		total += len(value)
+	}
+	return total
 }
 
 // ForwardedProto returns the forwarded scheme only when the immediate peer is

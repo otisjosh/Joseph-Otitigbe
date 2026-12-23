@@ -85,6 +85,11 @@ func TestClientIPResolverTrustedXFF(t *testing.T) {
 		{"client with port", "10.0.0.9:1234", []string{"[2001:db8:1::7]:443"}, "2001:db8:1::7"},
 		{"multiple header fields", "10.0.0.9:1234", []string{"203.0.113.9", "10.0.0.5"}, "203.0.113.9"},
 		{"more than 32 trusted entries", "10.0.0.9:1234", []string{strings.TrimSuffix(strings.Repeat("10.0.0.5,", 33), ",")}, "10.0.0.9"},
+		{"single oversized field with valid rightmost client", "10.0.0.9:1234", []string{strings.Repeat("a", maxForwardedForHeaderBytes) + ",203.0.113.9"}, "10.0.0.9"},
+		{"multiple fields combined oversized", "10.0.0.9:1234", []string{strings.Repeat("a", maxForwardedForHeaderBytes-len("203.0.113.9")+1), "203.0.113.9"}, "10.0.0.9"},
+		{"multiple fields exceed limit after separator", "10.0.0.9:1234", []string{strings.Repeat("a", maxForwardedForHeaderBytes-len("203.0.113.9")), "203.0.113.9"}, "10.0.0.9"},
+		{"valid header within limit", "10.0.0.9:1234", []string{strings.Repeat(" ", maxForwardedForHeaderBytes/2) + "203.0.113.9, 10.0.0.5"}, "203.0.113.9"},
+		{"malformed left entries within limit", "10.0.0.9:1234", []string{"garbage, not-an-ip, 203.0.113.9, 10.0.0.5"}, "203.0.113.9"},
 		{"oversized token", "10.0.0.9:1234", []string{strings.Repeat("a", maxForwardedForHeaderBytes+1)}, "10.0.0.9"},
 	}
 	for _, test := range tests {
@@ -96,6 +101,26 @@ func TestClientIPResolverTrustedXFF(t *testing.T) {
 			}
 			if got := resolver.Resolve(req).String(); got != test.want {
 				t.Fatalf("Resolve() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestForwardedForHeaderBytesCountsFieldsAndSeparators(t *testing.T) {
+	tests := []struct {
+		name   string
+		values []string
+		want   int
+	}{
+		{"no fields", nil, 0},
+		{"one field", []string{"abc"}, 3},
+		{"two fields", []string{"abc", "de"}, 6},
+		{"empty fields", []string{"", ""}, 1},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := forwardedForHeaderBytes(test.values); got != test.want {
+				t.Fatalf("forwardedForHeaderBytes(%v) = %d, want %d", test.values, got, test.want)
 			}
 		})
 	}
