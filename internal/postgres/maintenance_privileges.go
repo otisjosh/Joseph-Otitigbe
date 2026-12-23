@@ -112,43 +112,24 @@ func grantMaintenanceTablePrivileges(ctx context.Context, tx pgx.Tx, schemaName,
 	return nil
 }
 
+// Operator-created relations are outside the migration role's authority and must not
+// block a reconcile; verification still rejects any maintenance grant on them.
 func revokeUnrelatedMaintenanceGrants(ctx context.Context, tx pgx.Tx, schemaName, ident string) error {
-	rows, err := tx.Query(ctx, `SELECT c.relname, c.relkind::text
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relkind IN ('r', 'S')
-ORDER BY c.relname`, schemaName)
-	if err != nil {
-		return fmt.Errorf("inspect maintenance grant targets: %w", err)
-	}
-	type grantTarget struct {
-		name string
-		kind string
-	}
-	var targets []grantTarget
-	for rows.Next() {
-		var target grantTarget
-		if err := rows.Scan(&target.name, &target.kind); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan maintenance grant target: %w", err)
-		}
-		targets = append(targets, target)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("inspect maintenance grant targets: %w", err)
-	}
-	rows.Close()
-	for _, target := range targets {
-		if target.name == "atlas_webhook_deliveries" || target.name == "atlas_schema_migrations" {
+	for _, name := range applicationTableNames() {
+		if name == "atlas_webhook_deliveries" || name == "atlas_schema_migrations" {
 			continue
 		}
-		objectType := "TABLE"
-		if target.kind == "S" {
-			objectType = "SEQUENCE"
+		if _, err := tx.Exec(ctx, `REVOKE ALL PRIVILEGES ON TABLE `+qualifiedRelation(schemaName, name)+` FROM `+ident); err != nil {
+			return fmt.Errorf("revoke unrelated maintenance table privilege: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `REVOKE ALL PRIVILEGES ON `+objectType+` `+qualifiedRelation(schemaName, target.name)+` FROM `+ident); err != nil {
-			return fmt.Errorf("revoke unrelated maintenance privilege: %w", err)
+	}
+	sequences, err := applicationSequences(ctx, tx, schemaName, applicationTableNames())
+	if err != nil {
+		return err
+	}
+	for _, name := range sequences {
+		if _, err := tx.Exec(ctx, `REVOKE ALL PRIVILEGES ON SEQUENCE `+qualifiedRelation(schemaName, name)+` FROM `+ident); err != nil {
+			return fmt.Errorf("revoke unrelated maintenance sequence privilege: %w", err)
 		}
 	}
 	return nil

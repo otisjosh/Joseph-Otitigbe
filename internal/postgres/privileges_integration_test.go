@@ -1419,4 +1419,16 @@ func TestMaintenancePrivilegeVerificationRejectsUnrelatedGrants(t *testing.T) {
 	if err := VerifyMaintenancePrivileges(ctx, maintenancePool, MaintenancePrivilegeOptions{Role: db.maintenance, Database: db.databaseName}); err != nil {
 		t.Fatalf("VerifyMaintenancePrivileges() after reconcile error = %v", err)
 	}
+
+	if _, err := databasePool.Exec(ctx, `CREATE TABLE maintenance_operator_table (id integer PRIMARY KEY)`); err != nil {
+		t.Fatalf("create operator-owned table: %v", err)
+	}
+	migrationPool, err := pgxpool.New(ctx, db.migrationURL())
+	if err != nil {
+		t.Fatalf("connect migration database for operator-table reconcile: %v", err)
+	}
+	defer migrationPool.Close()
+	if err := ReconcileMaintenancePrivileges(ctx, migrationPool, db.maintenance); err != nil {
+		t.Fatalf("ReconcileMaintenancePrivileges() with operator-owned table error = %v", err)
+	}
 }
