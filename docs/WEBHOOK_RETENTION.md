@@ -67,7 +67,7 @@ A dedicated `atlas_maintenance` login role is provisioned separately from the bo
 
 It has no `INSERT` or `UPDATE` on deliveries, no `DELETE` on the migration ledger, no access to records, audit events, API keys, endpoints, or idempotency rows, no schema `CREATE`, no database `CREATE` or `TEMPORARY`, no role memberships, and no administrative attributes.
 
-Before each cleanup, the command verifies every explicit relation and column ACL in every non-system schema. This includes ordinary tables, partitioned tables, views, materialized views, foreign tables, and sequences, as well as `PUBLIC` grants, grant options, and relation/schema ownership.
+Before each cleanup, the command verifies every explicit relation and column ACL in every non-system schema. This includes ordinary tables, partitioned tables, views, materialized views, foreign tables, and sequences, as well as `PUBLIC` grants, grant options, relation/schema ownership, and schema `USAGE` outside the application schema.
 
 The role is created by `atlas provision`, and the ACLs for the known application relations are reconciled by `atlas migrate` after the schema exists. Reconciliation does not alter operator-created relations in the application schema; an unexpected grant on one is rejected by the pre-cleanup verification instead.
 

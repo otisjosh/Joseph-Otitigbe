@@ -335,6 +335,30 @@ WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
 	if schemasWithCreate != 0 {
 		return fmt.Errorf("%w: role has CREATE on a schema", ErrMaintenancePrivilegesExcessive)
 	}
+	var schemasWithUsage int
+	if err := queryer.QueryRow(ctx, `SELECT count(*) FROM pg_namespace n
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND n.nspname <> $1
+  AND has_schema_privilege(current_user, n.oid, 'USAGE')`, schemaName).Scan(&schemasWithUsage); err != nil {
+		return fmt.Errorf("inspect maintenance schema USAGE authority: %w", err)
+	}
+	if schemasWithUsage != 0 {
+		return fmt.Errorf("%w: role has USAGE on a schema outside the application schema", ErrMaintenancePrivilegesExcessive)
+	}
+	var schemaGrantOptions int
+	if err := queryer.QueryRow(ctx, `SELECT count(*)
+FROM pg_namespace n
+CROSS JOIN LATERAL aclexplode(n.nspacl) acl
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%'
+  AND acl.grantee IN (0, (SELECT oid FROM pg_roles WHERE rolname = current_user))
+  AND acl.is_grantable`).Scan(&schemaGrantOptions); err != nil {
+		return fmt.Errorf("inspect maintenance schema grant options: %w", err)
+	}
+	if schemaGrantOptions != 0 {
+		return fmt.Errorf("%w: role has a schema privilege with grant option", ErrMaintenancePrivilegesExcessive)
+	}
 
 	deliveries := qualifiedRelation(schemaName, "atlas_webhook_deliveries")
 	ledger := qualifiedRelation(schemaName, "atlas_schema_migrations")

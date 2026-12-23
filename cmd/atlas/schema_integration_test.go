@@ -67,6 +67,8 @@ func mainSchemaURL(t *testing.T) string {
 		maintenance := pgx.Identifier{maintenanceRole}.Sanitize()
 		statements = append(statements,
 			"GRANT USAGE ON SCHEMA "+quotedSchema+" TO "+maintenance,
+			"REVOKE USAGE ON SCHEMA public FROM "+maintenance,
+			"REVOKE USAGE ON SCHEMA public FROM PUBLIC",
 			"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM "+maintenance,
 			"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM "+maintenance,
 		)

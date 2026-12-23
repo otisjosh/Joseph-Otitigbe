@@ -1480,6 +1480,21 @@ func TestMaintenancePrivilegeVerificationRejectsAllRelationKindsAndSchemas(t *te
 			setup: []string{},
 			grant: `GRANT SELECT (name) ON atlas_records TO %s`,
 		},
+		{
+			name:  "usage on another schema",
+			setup: []string{`CREATE SCHEMA maintenance_other_schema`},
+			grant: `GRANT USAGE ON SCHEMA maintenance_other_schema TO %s`,
+		},
+		{
+			name:  "public usage on another schema",
+			setup: []string{`CREATE SCHEMA maintenance_other_schema`},
+			grant: `GRANT USAGE ON SCHEMA maintenance_other_schema TO PUBLIC`,
+		},
+		{
+			name:  "schema grant option on application schema",
+			setup: []string{},
+			grant: `GRANT USAGE ON SCHEMA public TO %s WITH GRANT OPTION`,
+		},
 	}
 
 	for _, tc := range cases {
