@@ -47,10 +47,12 @@ services:
       ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
       ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
       ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
+      ATLAS_MAINTENANCE_ROLE: "${ATLAS_MAINTENANCE_ROLE:-atlas_maintenance}"
       ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
       ATLAS_PROVISION_MODE: "${ATLAS_PROVISION_MODE:-upgrade}"
       ATLAS_MIGRATION_PASSWORD: "${ATLAS_MIGRATION_PASSWORD:?Set ATLAS_MIGRATION_PASSWORD in .env or the environment}"
       ATLAS_RUNTIME_PASSWORD: "${ATLAS_RUNTIME_PASSWORD:?Set ATLAS_RUNTIME_PASSWORD in .env or the environment}"
+      ATLAS_MAINTENANCE_PASSWORD: "${ATLAS_MAINTENANCE_PASSWORD:?Set ATLAS_MAINTENANCE_PASSWORD in .env or the environment}"
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -91,6 +93,7 @@ services:
       PGPASSWORD: "${ATLAS_MIGRATION_PASSWORD:?Set ATLAS_MIGRATION_PASSWORD in .env or the environment}"
       ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
       ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
+      ATLAS_MAINTENANCE_ROLE: "${ATLAS_MAINTENANCE_ROLE:-atlas_maintenance}"
       ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
       ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
       ATLAS_MIGRATION_TIMEOUT: "${ATLAS_MIGRATION_TIMEOUT:-10m}"
@@ -135,6 +138,7 @@ services:
       PGPASSWORD: "${ATLAS_RUNTIME_PASSWORD:?Set ATLAS_RUNTIME_PASSWORD in .env or the environment}"
       ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
       ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
+      ATLAS_MAINTENANCE_ROLE: "${ATLAS_MAINTENANCE_ROLE:-atlas_maintenance}"
       ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
       ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
       ATLAS_ADDR: "0.0.0.0:8080"
@@ -167,6 +171,53 @@ services:
       timeout: 3s
       retries: 3
       start_period: 30s
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  webhook-retention:
+    profiles: ["maintenance"]
+    image: ${ATLAS_IMAGE:-atlas:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    command: ["webhook-retention"]
+    environment:
+      ATLAS_MAINTENANCE_DATABASE_URL: "postgres://${ATLAS_MAINTENANCE_ROLE:-atlas_maintenance}@postgres:5432/${POSTGRES_DB:-atlas}?sslmode=disable"
+      ATLAS_DATABASE_SSL_MODE: "${ATLAS_DATABASE_SSL_MODE:-disable}"
+      ATLAS_DATABASE_CA_CERT: "${ATLAS_DATABASE_CA_CERT:-}"
+      ATLAS_DB_POOL_MAX_CONNS: "${ATLAS_DB_POOL_MAX_CONNS:-5}"
+      ATLAS_DB_POOL_MIN_CONNS: "${ATLAS_DB_POOL_MIN_CONNS:-0}"
+      ATLAS_DB_POOL_MAX_CONN_LIFETIME: "${ATLAS_DB_POOL_MAX_CONN_LIFETIME:-30m}"
+      ATLAS_DB_POOL_MAX_CONN_IDLE_TIME: "${ATLAS_DB_POOL_MAX_CONN_IDLE_TIME:-5m}"
+      ATLAS_DB_POOL_HEALTH_CHECK_PERIOD: "${ATLAS_DB_POOL_HEALTH_CHECK_PERIOD:-30s}"
+      ATLAS_DB_CONNECT_TIMEOUT: "${ATLAS_DB_CONNECT_TIMEOUT:-5s}"
+      PGPASSWORD: "${ATLAS_MAINTENANCE_PASSWORD:?Set ATLAS_MAINTENANCE_PASSWORD in .env or the environment}"
+      ATLAS_MAINTENANCE_ROLE: "${ATLAS_MAINTENANCE_ROLE:-atlas_maintenance}"
+      ATLAS_MIGRATION_ROLE: "${ATLAS_MIGRATION_ROLE:-atlas_migrator}"
+      ATLAS_RUNTIME_ROLE: "${ATLAS_RUNTIME_ROLE:-atlas_runtime}"
+      ATLAS_BOOTSTRAP_ROLE: "${ATLAS_BOOTSTRAP_ROLE:-${POSTGRES_USER:-atlas}}"
+      ATLAS_DATABASE_NAME: "${POSTGRES_DB:-atlas}"
+      ATLAS_WEBHOOK_RETENTION_BATCH_SIZE: "${ATLAS_WEBHOOK_RETENTION_BATCH_SIZE:-500}"
+      ATLAS_WEBHOOK_RETENTION_MAX_BATCHES: "${ATLAS_WEBHOOK_RETENTION_MAX_BATCHES:-100}"
+      ATLAS_WEBHOOK_RETENTION_TIMEOUT: "${ATLAS_WEBHOOK_RETENTION_TIMEOUT:-5m}"
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     stop_grace_period: 30s
     logging:
       driver: json-file

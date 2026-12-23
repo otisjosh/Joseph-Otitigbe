@@ -577,5 +577,7 @@ func quoteIdentifier(name string) string {
 func IsPrivilegeError(err error) bool {
 	return errors.Is(err, ErrRuntimePrivilegesInsufficient) ||
 		errors.Is(err, ErrRuntimePrivilegesExcessive) ||
-		errors.Is(err, ErrMigrationPrivilegesInsufficient)
+		errors.Is(err, ErrMigrationPrivilegesInsufficient) ||
+		errors.Is(err, ErrMaintenancePrivilegesInsufficient) ||
+		errors.Is(err, ErrMaintenancePrivilegesExcessive)
 }

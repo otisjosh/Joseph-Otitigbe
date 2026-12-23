@@ -54,6 +54,22 @@ func TestLoadMigrationDatabaseURLDoesNotFallBack(t *testing.T) {
 	}
 }
 
+func TestLoadMaintenanceDatabaseURLDoesNotFallBack(t *testing.T) {
+	values := map[string]string{"DATABASE_URL": "postgres://runtime@localhost:5432/atlas?sslmode=disable"}
+	getenv := func(key string) string { return values[key] }
+	if _, err := loadMaintenanceDatabaseURL(getenv); err == nil || err.Error() != "ATLAS_MAINTENANCE_DATABASE_URL is required" {
+		t.Fatalf("missing maintenance URL error = %v, want required-setting error", err)
+	}
+	values["ATLAS_MAINTENANCE_DATABASE_URL"] = "not a postgres URL"
+	if _, err := loadMaintenanceDatabaseURL(getenv); err == nil || err.Error() != "ATLAS_MAINTENANCE_DATABASE_URL is invalid" {
+		t.Fatalf("invalid maintenance URL error = %v, want safe configuration error", err)
+	}
+	values["ATLAS_MAINTENANCE_DATABASE_URL"] = "postgres://maintenance@localhost:5432/atlas?sslmode=disable"
+	if got, err := loadMaintenanceDatabaseURL(getenv); err != nil || got != values["ATLAS_MAINTENANCE_DATABASE_URL"] {
+		t.Fatalf("valid maintenance URL = %q, error = %v", got, err)
+	}
+}
+
 func TestLoadDatabaseTLSDefaultsToVerifyFullAndRequiresCA(t *testing.T) {
 	values := map[string]string{}
 	getenv := func(key string) string { return values[key] }
@@ -87,6 +103,7 @@ func TestDatabaseCommandsUseSharedPoolPolicy(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://runtime@localhost:5432/atlas?sslmode=disable")
 	t.Setenv("ATLAS_MIGRATION_DATABASE_URL", "postgres://migrator@localhost:5432/atlas?sslmode=disable")
 	t.Setenv("ATLAS_BOOTSTRAP_DATABASE_URL", "postgres://bootstrap@localhost:5432/atlas?sslmode=disable")
+	t.Setenv("ATLAS_MAINTENANCE_DATABASE_URL", "postgres://maintenance@localhost:5432/atlas?sslmode=disable")
 	t.Setenv("ATLAS_DATABASE_SSL_MODE", postgres.DatabaseSSLModeDisable)
 	t.Setenv("ATLAS_DB_POOL_MAX_CONNS", "0")
 
@@ -96,6 +113,7 @@ func TestDatabaseCommandsUseSharedPoolPolicy(t *testing.T) {
 	}{
 		{name: "migrate", run: func() error { return migrateDatabase(nil) }},
 		{name: "db-check", run: func() error { return dbCheck(nil) }},
+		{name: "webhook-retention", run: func() error { return webhookRetention(nil) }},
 		{name: "provision", run: func() error { return provisionDatabase(nil) }},
 		{name: "provision-key", run: func() error {
 			return provisionKeyWithOutput([]string{"--name", "test", "--role", "admin"}, io.Discard)

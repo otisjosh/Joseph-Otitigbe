@@ -33,9 +33,12 @@ jobs:
       ATLAS_BOOTSTRAP_ROLE: postgres
       ATLAS_MIGRATION_ROLE: atlas_migrator
       ATLAS_RUNTIME_ROLE: atlas_runtime
+      ATLAS_MAINTENANCE_ROLE: atlas_maintenance
       ATLAS_MIGRATION_PASSWORD: ci-migration-password
       ATLAS_RUNTIME_PASSWORD: ci-runtime-password
+      ATLAS_MAINTENANCE_PASSWORD: ci-maintenance-password
       ATLAS_MIGRATION_DATABASE_URL: postgres://atlas_migrator:ci-migration-password@localhost:5432/atlas_test?sslmode=disable
+      ATLAS_MAINTENANCE_DATABASE_URL: postgres://atlas_maintenance:ci-maintenance-password@localhost:5432/atlas_test?sslmode=disable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -69,11 +72,13 @@ jobs:
             NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
           CREATE ROLE atlas_runtime LOGIN PASSWORD 'ci-runtime-password'
             NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
+          CREATE ROLE atlas_maintenance LOGIN PASSWORD 'ci-maintenance-password'
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT;
           REVOKE TEMPORARY, CREATE ON DATABASE atlas_test FROM PUBLIC;
           REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-          GRANT CONNECT ON DATABASE atlas_test TO atlas_migrator, atlas_runtime;
+          GRANT CONNECT ON DATABASE atlas_test TO atlas_migrator, atlas_runtime, atlas_maintenance;
           GRANT USAGE, CREATE ON SCHEMA public TO atlas_migrator;
-          GRANT USAGE ON SCHEMA public TO atlas_runtime;
+          GRANT USAGE ON SCHEMA public TO atlas_runtime, atlas_maintenance;
           SQL
       - name: Apply database migrations explicitly
         run: go run ./cmd/atlas migrate
@@ -99,6 +104,7 @@ jobs:
       POSTGRES_PASSWORD: compose-ci-not-a-secret
       ATLAS_MIGRATION_PASSWORD: compose-ci-migration-not-a-secret
       ATLAS_RUNTIME_PASSWORD: compose-ci-runtime-not-a-secret
+      ATLAS_MAINTENANCE_PASSWORD: compose-ci-maintenance-not-a-secret
       ATLAS_IMAGE: atlas:ci
       ATLAS_PORT: "18080"
       ATLAS_RATE_LIMIT_PER_KEY: "10000"
@@ -162,7 +168,9 @@ jobs:
           docker compose logs --no-color provision | grep -q 'provision_completed'
           docker compose logs --no-color migrate | grep -q 'migration_completed'
           docker compose exec -T atlas /atlas db-check
-          docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 16)"' | grep -qx t
+          docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 17)"' | grep -qx t
+      - name: Verify webhook retention maintenance command
+        run: docker compose --profile maintenance run --rm webhook-retention
       - name: Seed deterministic webhook replay fixture
         run: |
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < web/e2e/fixtures/replay-delivery.sql

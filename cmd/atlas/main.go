@@ -63,6 +63,10 @@ func loadMigrationDatabaseURL(getenv func(string) string) (string, error) {
 	return loadDatabaseURLSetting(getenv, "ATLAS_MIGRATION_DATABASE_URL")
 }
 
+func loadMaintenanceDatabaseURL(getenv func(string) string) (string, error) {
+	return loadDatabaseURLSetting(getenv, "ATLAS_MAINTENANCE_DATABASE_URL")
+}
+
 func loadBootstrapDatabaseURL(getenv func(string) string) (string, error) {
 	return loadDatabaseURLSetting(getenv, "ATLAS_BOOTSTRAP_DATABASE_URL")
 }
@@ -106,6 +110,10 @@ func loadDatabaseName(getenv func(string) string) (string, error) {
 		return "", errors.New("ATLAS_DATABASE_NAME is invalid")
 	}
 	return name, nil
+}
+
+func loadMaintenanceRole(getenv func(string) string) (string, error) {
+	return loadRoleSetting(getenv, "ATLAS_MAINTENANCE_ROLE", "atlas_maintenance")
 }
 
 func loadProvisionMode(getenv func(string) string) (postgres.ProvisionMode, error) {
@@ -181,12 +189,17 @@ func openRuntimeDatabase(ctx context.Context, databaseURL string, tlsConfig post
 		pool.Close()
 		return nil, nil, nil, err
 	}
+	maintenanceRole, err := loadMaintenanceRole(os.Getenv)
+	if err != nil {
+		pool.Close()
+		return nil, nil, nil, err
+	}
 	databaseName, err := loadDatabaseName(os.Getenv)
 	if err != nil {
 		pool.Close()
 		return nil, nil, nil, err
 	}
-	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+	if err := postgres.ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, maintenanceRole); err != nil {
 		pool.Close()
 		return nil, nil, nil, err
 	}
@@ -260,11 +273,15 @@ func migrateDatabase(args []string) error {
 	if err != nil {
 		return err
 	}
+	maintenanceRole, err := loadMaintenanceRole(os.Getenv)
+	if err != nil {
+		return err
+	}
 	databaseName, err := loadDatabaseName(os.Getenv)
 	if err != nil {
 		return err
 	}
-	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+	if err := postgres.ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, maintenanceRole); err != nil {
 		return err
 	}
 
@@ -288,6 +305,15 @@ func migrateDatabase(args []string) error {
 	}
 	if err := postgres.ReconcileRuntimePrivileges(ctx, pool, runtimeRole); err != nil {
 		return fmt.Errorf("reconcile runtime privileges: %w", err)
+	}
+	maintenanceExists, err := postgres.RoleExists(ctx, pool, maintenanceRole)
+	if err != nil {
+		return fmt.Errorf("inspect maintenance role: %w", err)
+	}
+	if maintenanceExists {
+		if err := postgres.ReconcileMaintenancePrivileges(ctx, pool, maintenanceRole); err != nil {
+			return fmt.Errorf("reconcile maintenance privileges: %w", err)
+		}
 	}
 	if err := postgres.VerifySchema(ctx, pool); err != nil {
 		return fmt.Errorf("verify migrated schema: %w", err)
@@ -334,11 +360,15 @@ func dbCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	maintenanceRole, err := loadMaintenanceRole(os.Getenv)
+	if err != nil {
+		return err
+	}
 	databaseName, err := loadDatabaseName(os.Getenv)
 	if err != nil {
 		return err
 	}
-	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+	if err := postgres.ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, maintenanceRole); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -358,6 +388,94 @@ func dbCheck(args []string) error {
 		BootstrapRole: bootstrapRole,
 	}); err != nil {
 		return fmt.Errorf("verify runtime privileges: %w", err)
+	}
+	return nil
+}
+
+func webhookRetention(args []string) error {
+	flags := flag.NewFlagSet("webhook-retention", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("webhook-retention does not accept positional arguments")
+	}
+	databaseURL, err := loadMaintenanceDatabaseURL(os.Getenv)
+	if err != nil {
+		return err
+	}
+	tlsConfig, err := loadDatabaseTLS(os.Getenv)
+	if err != nil {
+		return err
+	}
+	poolConfig, err := loadDatabasePool(os.Getenv)
+	if err != nil {
+		return err
+	}
+	config, err := postgres.LoadWebhookRetentionConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
+	maintenanceRole, err := loadMaintenanceRole(os.Getenv)
+	if err != nil {
+		return err
+	}
+	runtimeRole, err := loadRoleSetting(os.Getenv, "ATLAS_RUNTIME_ROLE", "atlas_runtime")
+	if err != nil {
+		return err
+	}
+	migrationRole, err := loadRoleSetting(os.Getenv, "ATLAS_MIGRATION_ROLE", "atlas_migrator")
+	if err != nil {
+		return err
+	}
+	bootstrapRole, err := loadRoleSetting(os.Getenv, "ATLAS_BOOTSTRAP_ROLE", "atlas")
+	if err != nil {
+		return err
+	}
+	databaseName, err := loadDatabaseName(os.Getenv)
+	if err != nil {
+		return err
+	}
+	if err := postgres.ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, maintenanceRole); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), config.Timeout)
+	defer cancel()
+	pool, err := postgres.OpenWithTLS(ctx, databaseURL, tlsConfig, poolConfig)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := postgres.VerifySchema(ctx, pool); err != nil {
+		return fmt.Errorf("verify database schema: %w", err)
+	}
+	if err := postgres.VerifyMaintenancePrivileges(ctx, pool, postgres.MaintenancePrivilegeOptions{
+		Role:     maintenanceRole,
+		Database: databaseName,
+	}); err != nil {
+		return fmt.Errorf("verify maintenance privileges: %w", err)
+	}
+	result, err := postgres.CleanupWebhookDeliveries(ctx, pool, postgres.WebhookRetentionOptions{
+		BatchSize:  config.BatchSize,
+		MaxBatches: config.MaxBatches,
+	})
+	if err != nil {
+		return err
+	}
+	logger := newJSONLogger(os.Stderr)
+	logger.Info("webhook_retention_completed",
+		slog.Int64("succeeded_deleted", result.SucceededDeleted),
+		slog.Int64("failed_deleted", result.FailedDeleted),
+		slog.Int64("total_deleted", result.TotalDeleted()),
+		slog.Int("batches", result.Batches),
+		slog.Int64("duration_ms", result.Duration.Milliseconds()),
+	)
+	if result.LimitReached {
+		logger.Warn("webhook_retention_batch_limit_reached",
+			slog.Int("max_batches", config.MaxBatches),
+			slog.Int("batch_size", config.BatchSize),
+		)
 	}
 	return nil
 }
@@ -399,11 +517,15 @@ func provisionDatabase(args []string) error {
 	if err != nil {
 		return err
 	}
+	maintenanceRole, err := loadMaintenanceRole(os.Getenv)
+	if err != nil {
+		return err
+	}
 	databaseName, err := loadDatabaseName(os.Getenv)
 	if err != nil {
 		return err
 	}
-	if err := postgres.ValidateDistinctRoles(bootstrapRole, migrationRole, runtimeRole); err != nil {
+	if err := postgres.ValidateProvisionRoles(bootstrapRole, migrationRole, runtimeRole, maintenanceRole); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -414,13 +536,15 @@ func provisionDatabase(args []string) error {
 	}
 	defer pool.Close()
 	if err := postgres.Provision(ctx, pool, postgres.ProvisionOptions{
-		Mode:              mode,
-		BootstrapRole:     bootstrapRole,
-		MigrationRole:     migrationRole,
-		RuntimeRole:       runtimeRole,
-		MigrationPassword: os.Getenv("ATLAS_MIGRATION_PASSWORD"),
-		RuntimePassword:   os.Getenv("ATLAS_RUNTIME_PASSWORD"),
-		DatabaseName:      databaseName,
+		Mode:                mode,
+		BootstrapRole:       bootstrapRole,
+		MigrationRole:       migrationRole,
+		RuntimeRole:         runtimeRole,
+		MaintenanceRole:     maintenanceRole,
+		MigrationPassword:   os.Getenv("ATLAS_MIGRATION_PASSWORD"),
+		RuntimePassword:     os.Getenv("ATLAS_RUNTIME_PASSWORD"),
+		MaintenancePassword: os.Getenv("ATLAS_MAINTENANCE_PASSWORD"),
+		DatabaseName:        databaseName,
 	}); err != nil {
 		return err
 	}
@@ -634,6 +758,23 @@ func main() {
 				logger.Error("migration_privileges_invalid")
 			} else {
 				logger.Error("migration_failed")
+			}
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "webhook-retention" {
+		if err := webhookRetention(os.Args[2:]); err != nil {
+			logger := newJSONLogger(os.Stderr)
+			switch {
+			case postgres.IsSchemaCompatibilityError(err):
+				logger.Error("webhook_retention_schema_incompatible", slog.String("reason", err.Error()))
+			case postgres.IsTLSConfigError(err), postgres.IsPoolConfigError(err), postgres.IsWebhookRetentionConfigError(err):
+				logger.Error("webhook_retention_configuration_invalid", slog.String("reason", err.Error()))
+			case postgres.IsPrivilegeError(err):
+				logger.Error("webhook_retention_privileges_invalid")
+			default:
+				logger.Error("webhook_retention_failed")
 			}
 			os.Exit(1)
 		}
