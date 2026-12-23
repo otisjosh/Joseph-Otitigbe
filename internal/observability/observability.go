@@ -21,6 +21,16 @@ func RequestIDFromContext(ctx context.Context) (string, bool) {
 }
 
 func RequestLogging(logger *slog.Logger, next http.Handler) http.Handler {
+	return requestLogging(logger, next, nil)
+}
+
+// RequestLoggingWithMetrics records the same request log and the HTTP metric
+// lifecycle in one middleware so requests are not counted by nested wrappers.
+func RequestLoggingWithMetrics(logger *slog.Logger, next http.Handler, metrics *Metrics) http.Handler {
+	return requestLogging(logger, next, metrics)
+}
+
+func requestLogging(logger *slog.Logger, next http.Handler, metrics *Metrics) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, err := newRequestID()
 		if err != nil {
@@ -34,15 +44,24 @@ func RequestLogging(logger *slog.Logger, next http.Handler) http.Handler {
 		r = r.WithContext(ctx)
 
 		recorder := &statusRecorder{ResponseWriter: w}
+		route := routeTemplate(r.URL.Path)
 		started := time.Now()
+		if metrics != nil {
+			metrics.beginHTTPRequest()
+			defer metrics.endHTTPRequest()
+		}
 		defer func() {
+			status := recorder.statusCode()
 			logger.Info("http_request",
 				slog.String("request_id", id),
 				slog.String("method", r.Method),
-				slog.String("route", routeTemplate(r.URL.Path)),
-				slog.Int("status", recorder.statusCode()),
+				slog.String("route", route),
+				slog.Int("status", status),
 				slog.Int64("duration_ms", time.Since(started).Milliseconds()),
 			)
+			if metrics != nil {
+				metrics.observeHTTPRequest(r.Method, route, status, time.Since(started))
+			}
 		}()
 		next.ServeHTTP(recorder, r)
 	})
@@ -94,6 +113,9 @@ func routeTemplate(path string) string {
 	}
 	if path == "/records/bulk" {
 		return "/records/bulk"
+	}
+	if path == "/admin" || strings.HasPrefix(path, "/admin/") {
+		return "/admin/"
 	}
 	if strings.HasPrefix(path, "/records/") {
 		return "/records/{id}"
@@ -151,12 +173,11 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(struct {
 		Error struct {
-			Code string `json:"code"`
+			Code    string `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}{Error: struct {
-		Code string `json:"code"`
+		Code    string `json:"code"`
 		Message string `json:"message"`
 	}{Code: code, Message: message}})
 }
-

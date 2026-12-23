@@ -88,6 +88,7 @@ func TestRouteTemplateMapsWebhookRoutes(t *testing.T) {
 }
 
 type pingerFunc func(context.Context) error
+
 func (f pingerFunc) Ping(ctx context.Context) error { return f(ctx) }
 
 func TestReadinessSucceedsWithBoundedContext(t *testing.T) {

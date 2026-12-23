@@ -47,6 +47,9 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 	if len(deliveries) != 1 || deliveries[0].Status != "pending" || deliveries[0].EventType != webhooks.EventRecordCreated || deliveries[0].EventID == "" {
 		t.Fatalf("deliveries = %+v, want one pending record.created delivery", deliveries)
 	}
+	if pending, delivering, err := store.CountDeliveryStatuses(ctx); err != nil || pending != 1 || delivering != 0 {
+		t.Fatalf("CountDeliveryStatuses() = %d/%d, err=%v; want one pending delivery", pending, delivering, err)
+	}
 
 	jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil {
@@ -54,6 +57,9 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 	}
 	if len(jobs) != 1 {
 		t.Fatalf("claimed jobs = %+v, want one", jobs)
+	}
+	if pending, delivering, err := store.CountDeliveryStatuses(ctx); err != nil || pending != 0 || delivering != 1 {
+		t.Fatalf("CountDeliveryStatuses() after claim = %d/%d, err=%v; want one delivering delivery", pending, delivering, err)
 	}
 	job := jobs[0]
 	if job.URL != endpoint.URL || job.Secret != "test-secret" || job.Attempts != 1 || job.Status != "delivering" {
@@ -80,6 +86,9 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 	}
 	if len(deliveries) != 1 || deliveries[0].Status != "succeeded" || deliveries[0].DeliveredAt == nil {
 		t.Fatalf("deliveries after completion = %+v, want one succeeded delivery", deliveries)
+	}
+	if pending, delivering, err := store.CountDeliveryStatuses(ctx); err != nil || pending != 0 || delivering != 0 {
+		t.Fatalf("CountDeliveryStatuses() after completion = %d/%d, err=%v; want no queued deliveries", pending, delivering, err)
 	}
 
 	if _, err := recordStore.Create(ctx, "Grace Hopper", fmt.Sprintf("grace-%d@example.test", time.Now().UnixNano())); err != nil {

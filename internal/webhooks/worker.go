@@ -24,6 +24,20 @@ type HTTPDoer interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
+// LifecycleMetrics is implemented by the observability package. Keeping the
+// dependency here as an interface avoids a package cycle with auth and logging.
+type LifecycleMetrics interface {
+	DeliveryAttempt(eventType string)
+	DeliverySucceeded(eventType string)
+	DeliveryFailed(eventType string)
+	DeliveryRetry(eventType string)
+	WorkerStarted()
+	WorkerStopped()
+	WorkerInFlight(count int64)
+	WorkerOutstanding(count int64)
+	WorkerClaimFailed()
+}
+
 type Worker struct {
 	store           Store
 	client          HTTPDoer
@@ -33,6 +47,7 @@ type Worker struct {
 	leaseDuration   time.Duration
 	batchSize       int
 	now             func() time.Time
+	metrics         LifecycleMetrics
 	runOnce         sync.Once
 	inFlight        atomic.Int64
 	outstanding     atomic.Int64
@@ -47,6 +62,13 @@ func NewWorkerWithConfig(store Store, logger *slog.Logger, client HTTPDoer, conf
 		return nil, err
 	}
 	return newWorker(store, logger, client, config), nil
+}
+
+// SetMetrics attaches lifecycle instrumentation. Call it before Run.
+func (w *Worker) SetMetrics(metrics LifecycleMetrics) {
+	if w != nil {
+		w.metrics = metrics
+	}
 }
 
 func newWorker(store Store, logger *slog.Logger, client HTTPDoer, config WorkerConfig) *Worker {
@@ -76,6 +98,14 @@ func (w *Worker) Run(ctx context.Context) {
 		return
 	}
 	w.runOnce.Do(func() {
+		if w.metrics != nil {
+			w.metrics.WorkerStarted()
+			defer func() {
+				w.metrics.WorkerInFlight(0)
+				w.metrics.WorkerOutstanding(0)
+				w.metrics.WorkerStopped()
+			}()
+		}
 		w.run(ctx)
 	})
 }
@@ -153,20 +183,26 @@ func (w *Worker) drainWithContext(stopCtx, workCtx context.Context) {
 				return
 			}
 			w.logger.Error("webhook_claim_failed")
+			if w.metrics != nil {
+				w.metrics.WorkerClaimFailed()
+			}
 			return
 		}
 		if len(jobs) == 0 {
 			return
 		}
 		w.outstanding.Add(int64(len(jobs)))
+		w.observeWorkerCounts()
 		for _, job := range jobs {
 			if stopCtx.Err() != nil {
 				return
 			}
 			w.outstanding.Add(-1)
 			w.inFlight.Add(1)
+			w.observeWorkerCounts()
 			w.deliver(workCtx, job)
 			w.inFlight.Add(-1)
+			w.observeWorkerCounts()
 		}
 	}
 }
@@ -174,6 +210,9 @@ func (w *Worker) drainWithContext(stopCtx, workCtx context.Context) {
 func (w *Worker) deliver(ctx context.Context, job DeliveryJob) {
 	if ctx.Err() != nil {
 		return
+	}
+	if w.metrics != nil {
+		w.metrics.DeliveryAttempt(job.EventType)
 	}
 	timestamp := w.now().UTC()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, job.URL, bytes.NewReader(job.Payload))
@@ -208,6 +247,10 @@ func (w *Worker) deliver(ctx context.Context, job DeliveryJob) {
 				return
 			}
 			w.logger.Error("webhook_complete_failed", "delivery_id", job.ID, "endpoint_id", job.EndpointID)
+			return
+		}
+		if w.metrics != nil {
+			w.metrics.DeliverySucceeded(job.EventType)
 		}
 		return
 	}
@@ -238,7 +281,23 @@ func (w *Worker) fail(ctx context.Context, job DeliveryJob, message string, perm
 			return
 		}
 		w.logger.Error("webhook_fail_record_failed", "delivery_id", job.ID, "endpoint_id", job.EndpointID)
+		return
 	}
+	if w.metrics != nil {
+		if final {
+			w.metrics.DeliveryFailed(job.EventType)
+		} else {
+			w.metrics.DeliveryRetry(job.EventType)
+		}
+	}
+}
+
+func (w *Worker) observeWorkerCounts() {
+	if w.metrics == nil {
+		return
+	}
+	w.metrics.WorkerInFlight(w.inFlight.Load())
+	w.metrics.WorkerOutstanding(w.outstanding.Load())
 }
 
 type idleConnectionCloser interface {

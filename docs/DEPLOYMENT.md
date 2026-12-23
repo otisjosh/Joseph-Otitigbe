@@ -12,6 +12,7 @@ This guide runs Atlas and PostgreSQL as a four-service core Docker Compose stack
 - Atlas verifies the schema on startup and fails clearly if the database is older, newer, incomplete, or uninitialized. It does not execute migrations during application startup.
 - PostgreSQL is not published to the host. Atlas is the only exposed service, and its host binding defaults to `127.0.0.1`.
 - Atlas health checks call its own `/readyz` endpoint through the `atlas healthcheck` command. `/healthz` remains a lightweight liveness probe.
+- An optional, separately bound Prometheus metrics listener is disabled by default; `/metrics` is never added to the public API listener. See [OBSERVABILITY.md](OBSERVABILITY.md) for access requirements.
 - Atlas serves the built React admin dashboard from `/admin/`; the image embeds the assets and requires no extra frontend service.
 - Compose rotates container logs with bounded `json-file` settings.
 
@@ -80,6 +81,9 @@ Important variables:
 | `ATLAS_WEBHOOK_RETENTION_BATCH_SIZE` | No | `500` | Rows deleted per maintenance transaction; hard maximum 500. |
 | `ATLAS_WEBHOOK_RETENTION_MAX_BATCHES` | No | `100` | Per-run database-load bound for webhook retention; maximum 1000. |
 | `ATLAS_WEBHOOK_RETENTION_TIMEOUT` | No | `5m` | Whole-command timeout for webhook retention; 1s–1h. |
+| `ATLAS_METRICS_ADDR` | No | empty (disabled) | Optional dedicated Prometheus metrics listen address. Leave empty to disable. A non-loopback address requires `ATLAS_METRICS_TOKEN`. |
+| `ATLAS_METRICS_TOKEN` | With non-loopback metrics | none | Bearer token for the metrics listener, at least 16 characters. Store it in the deployment secret manager. |
+| `ATLAS_METRICS_QUEUE_REFRESH_INTERVAL` | No | `30s` | Aggregate webhook queue metric refresh interval; 5s–10m. |
 
 Compose constructs four non-secret connection strings and supplies each password separately as `PGPASSWORD`:
 
@@ -174,6 +178,21 @@ curl -fsS http://127.0.0.1:8080/readyz
 ```
 
 `/healthz` returns an empty `200`. `/readyz` returns `{"status":"ready"}` when PostgreSQL is reachable. If `/healthz` succeeds but `/readyz` returns `503`, the Atlas process is alive but its database ping failed.
+
+## Application metrics
+
+Metrics are disabled unless `ATLAS_METRICS_ADDR` is set. When enabled, Atlas starts a separate metrics HTTP listener; the public API listener does not route `/metrics`. For loopback-only local inspection:
+
+```sh
+ATLAS_METRICS_ADDR=127.0.0.1:9090 go run ./cmd/atlas
+curl -fsS http://127.0.0.1:9090/metrics
+```
+
+A non-loopback address is rejected unless `ATLAS_METRICS_TOKEN` is at least 16 characters. Prometheus must send it as a bearer token. Put the token in a protected credentials file or secret manager, not in the URL. Use private VPC networking or a firewall/reverse proxy; Atlas does not provide TLS on the metrics listener.
+
+Compose passes `ATLAS_METRICS_ADDR`, `ATLAS_METRICS_TOKEN`, and `ATLAS_METRICS_QUEUE_REFRESH_INTERVAL` to the `atlas` service but does not publish a metrics port by default. For controlled local diagnostics, bind a host port to `127.0.0.1` with a Compose override; do not add a public metrics port. The aggregate webhook queue gauge refreshes every 30 seconds by default and keeps its last successful values when a refresh fails.
+
+The API process exposes HTTP request, pool, webhook delivery, worker, and queue metrics. The one-shot `webhook-retention` command emits `webhook_retention_completed` and, when applicable, `webhook_retention_batch_limit_reached` structured logs; collect these through the platform log service. There is no Pushgateway or API metric series for the maintenance process. See [OBSERVABILITY.md](OBSERVABILITY.md) for metric names, labels, security, Prometheus configuration, alert examples, and limitations.
 
 ## Admin dashboard
 
