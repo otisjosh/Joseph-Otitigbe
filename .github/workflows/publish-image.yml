@@ -1,0 +1,170 @@
+name: Publish Atlas Image
+
+on:
+  workflow_run:
+    workflows: ["Go CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-atlas-image-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+      DOCR_REGISTRY_HOST: registry.digitalocean.com
+      DOCR_REGISTRY_NAME: ${{ vars.DOCR_REGISTRY_NAME }}
+      DOCR_REPOSITORY: ${{ vars.DOCR_REPOSITORY }}
+      IMAGE_REPOSITORY: registry.digitalocean.com/${{ vars.DOCR_REGISTRY_NAME }}/${{ vars.DOCR_REPOSITORY }}
+      IMAGE_TAG: ${{ github.event.workflow_run.head_sha }}
+      IMAGE_REF: registry.digitalocean.com/${{ vars.DOCR_REGISTRY_NAME }}/${{ vars.DOCR_REPOSITORY }}:${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Validate triggering workflow run
+        env:
+          TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          TRIGGER_EVENT: ${{ github.event.workflow_run.event }}
+          TRIGGER_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          TRIGGER_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          test "$TRIGGER_CONCLUSION" = success
+          test "$TRIGGER_EVENT" = push
+          test "$TRIGGER_BRANCH" = main
+          test "$TRIGGER_REPOSITORY" = "$GITHUB_REPOSITORY"
+          [[ "$TRIGGER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$TRIGGER_SHA" = "$SOURCE_SHA"
+
+      - name: Validate DOCR configuration
+        env:
+          DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$DOCR_REGISTRY_NAME"
+          test -n "$DOCR_REPOSITORY"
+          [[ "$DOCR_REGISTRY_NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]
+          [[ "$DOCR_REPOSITORY" =~ ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$ ]]
+          test -n "${DIGITALOCEAN_ACCESS_TOKEN:-}"
+          test "$DOCR_REGISTRY_HOST" = registry.digitalocean.com
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checked-out commit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - name: Install pinned doctl
+        env:
+          DOCTL_VERSION: "2.20.0"
+          DOCTL_SHA256: "02dead5a1aa0322ab2404530d8ec1288c37b95bf88376b27cfe5d0981143b415"
+        run: |
+          set -euo pipefail
+          archive="doctl-${DOCTL_VERSION}-linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+            "https://github.com/digitalocean/doctl/releases/download/v${DOCTL_VERSION}/${archive}" \
+            --output "/tmp/${archive}"
+          printf '%s  %s\n' "$DOCTL_SHA256" "/tmp/${archive}" | sha256sum --check --status
+          tar -xzf "/tmp/${archive}" -C /tmp doctl
+          sudo install -m 0755 /tmp/doctl /usr/local/bin/doctl
+          doctl version
+
+      - name: Log in to DOCR
+        env:
+          DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "${DIGITALOCEAN_ACCESS_TOKEN:-}"
+          doctl registry login --expiry-seconds 900
+
+      - name: Build and publish image
+        id: publish
+        run: |
+          set -euo pipefail
+          docker build --pull --tag "$IMAGE_REF" .
+          docker push "$IMAGE_REF"
+          DIGEST_REF="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE_REF" \
+            | grep -F "${IMAGE_REPOSITORY}@sha256:" \
+            | head -n 1)"
+          test -n "$DIGEST_REF"
+          DIGEST="${DIGEST_REF##*@}"
+          IMMUTABLE_REF="${IMAGE_REPOSITORY}@${DIGEST}"
+          sh deploy/digitalocean/validate-image-digest.sh "$DIGEST" "$IMMUTABLE_REF"
+          {
+            echo "commit=$SOURCE_SHA"
+            echo "registry=$DOCR_REGISTRY_HOST"
+            echo "registry_name=$DOCR_REGISTRY_NAME"
+            echo "repository=$DOCR_REPOSITORY"
+            echo "tag=$IMAGE_TAG"
+            echo "digest=$DIGEST"
+            echo "image=$IMMUTABLE_REF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write deployment record
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+          IMMUTABLE_REF: ${{ steps.publish.outputs.image }}
+        run: |
+          set -euo pipefail
+          sh deploy/digitalocean/validate-image-digest.sh "$DIGEST" "$IMMUTABLE_REF"
+          jq -n \
+            --arg commit "$SOURCE_SHA" \
+            --arg registry "$DOCR_REGISTRY_HOST" \
+            --arg registry_name "$DOCR_REGISTRY_NAME" \
+            --arg repository "$DOCR_REPOSITORY" \
+            --arg tag "$IMAGE_TAG" \
+            --arg digest "$DIGEST" \
+            --arg image "$IMMUTABLE_REF" \
+            --arg workflow_run_id "${{ github.event.workflow_run.id }}" \
+            '{
+              commit: $commit,
+              registry: $registry,
+              registry_name: $registry_name,
+              repository: $repository,
+              tag: $tag,
+              digest: $digest,
+              image: $image,
+              workflow_run_id: $workflow_run_id
+            }' > "$RUNNER_TEMP/atlas-image-digest.json"
+          {
+            echo "## Atlas image published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Git commit | \`$SOURCE_SHA\` |"
+            echo "| Registry | \`$DOCR_REGISTRY_HOST/$DOCR_REGISTRY_NAME\` |"
+            echo "| Repository | \`$DOCR_REPOSITORY\` |"
+            echo "| Tag | \`$IMAGE_TAG\` |"
+            echo "| Digest | \`$DIGEST\` |"
+            echo "| Immutable image | \`$IMMUTABLE_REF\` |"
+            echo ""
+            echo "Deployment is not automatic. Use the immutable image reference in a reviewed staging spec."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: atlas-image-digest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/atlas-image-digest.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Log out of DOCR
+        if: always()
+        run: docker logout "$DOCR_REGISTRY_HOST" || true
