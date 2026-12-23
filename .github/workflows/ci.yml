@@ -162,7 +162,7 @@ jobs:
           docker compose logs --no-color provision | grep -q 'provision_completed'
           docker compose logs --no-color migrate | grep -q 'migration_completed'
           docker compose exec -T atlas /atlas db-check
-          docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 15)"' | grep -qx t
+          docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT EXISTS (SELECT 1 FROM atlas_schema_migrations WHERE version = 16)"' | grep -qx t
       - name: Seed deterministic webhook replay fixture
         run: |
           docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' < web/e2e/fixtures/replay-delivery.sql

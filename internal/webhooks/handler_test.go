@@ -140,11 +140,11 @@ func (s *handlerStore) ReplayDelivery(_ context.Context, endpointID, deliveryID 
 	s.replayDeliveryID = deliveryID
 	return s.replayed, nil
 }
-func (s *handlerStore) ClaimDeliveries(context.Context, int) ([]DeliveryJob, error) {
+func (s *handlerStore) ClaimDeliveries(context.Context, int, time.Duration) ([]DeliveryJob, error) {
 	return nil, nil
 }
-func (s *handlerStore) CompleteDelivery(context.Context, int64) error { return nil }
-func (s *handlerStore) FailDelivery(context.Context, int64, time.Time, string, bool) error {
+func (s *handlerStore) CompleteDelivery(context.Context, int64, string) error { return nil }
+func (s *handlerStore) FailDelivery(context.Context, int64, string, time.Time, string, bool) error {
 	return nil
 }
 

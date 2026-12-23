@@ -41,14 +41,14 @@ func TestWebhookDeliveryReplayResetsFailedAndSucceededDeliveries(t *testing.T) {
 		t.Fatalf("replay pending error = %v, want ErrDeliveryNotReplayable", err)
 	}
 
-	jobs, err := store.ClaimDeliveries(ctx, 10)
+	jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("ClaimDeliveries() = %+v, error = %v, want one job", jobs, err)
 	}
 	if _, err := store.ReplayDelivery(ctx, endpoint.ID, delivery.ID); !errors.Is(err, webhooks.ErrDeliveryNotReplayable) {
 		t.Fatalf("replay delivering error = %v, want ErrDeliveryNotReplayable", err)
 	}
-	if err := store.FailDelivery(ctx, delivery.ID, time.Now().UTC(), "delivery failed", true); err != nil {
+	if err := store.FailDelivery(ctx, jobs[0].ID, jobs[0].ClaimToken, time.Now().UTC(), "delivery failed", true); err != nil {
 		t.Fatalf("FailDelivery() error = %v", err)
 	}
 
@@ -60,11 +60,11 @@ func TestWebhookDeliveryReplayResetsFailedAndSucceededDeliveries(t *testing.T) {
 		t.Fatalf("replayed delivery = %+v, want pending reset delivery", replayed)
 	}
 
-	jobs, err = store.ClaimDeliveries(ctx, 10)
+	jobs, err = store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 || jobs[0].ID != delivery.ID || jobs[0].Attempts != 1 {
 		t.Fatalf("ClaimDeliveries() after replay = %+v, error = %v, want one first-attempt job", jobs, err)
 	}
-	if err := store.CompleteDelivery(ctx, delivery.ID); err != nil {
+	if err := store.CompleteDelivery(ctx, jobs[0].ID, jobs[0].ClaimToken); err != nil {
 		t.Fatalf("CompleteDelivery() error = %v", err)
 	}
 	replayed, err = store.ReplayDelivery(ctx, endpoint.ID, delivery.ID)

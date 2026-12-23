@@ -167,8 +167,8 @@ func TestProvisionFreshAndMigrateWithSeparateRoles(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM atlas_schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("runtime ledger read error = %v", err)
 	}
-	if count != 15 {
-		t.Fatalf("ledger count = %d, want 15", count)
+	if count != len(migrations) {
+		t.Fatalf("ledger count = %d, want %d", count, len(migrations))
 	}
 }
 

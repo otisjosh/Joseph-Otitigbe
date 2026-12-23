@@ -22,7 +22,7 @@ const (
 	DefaultMigrationStatementTimeout = 10 * time.Minute
 
 	// LatestSchemaVersion is the newest migration embedded in this binary.
-	LatestSchemaVersion int64 = 15
+	LatestSchemaVersion int64 = 16
 )
 
 // CurrentSchemaCompatibility is the schema range this binary was built and
@@ -62,6 +62,7 @@ var migrations = []migration{
 	{version: 13, up: "migrations/000013_index_audit_events_for_filtering.up.sql"},
 	{version: 14, up: "migrations/000014_add_webhook_endpoint_updated_at.up.sql"},
 	{version: 15, up: "migrations/000015_create_idempotency_keys.up.sql"},
+	{version: 16, up: "migrations/000016_add_webhook_delivery_lease.up.sql"},
 }
 
 type SchemaCompatibility struct {

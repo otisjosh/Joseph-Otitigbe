@@ -491,6 +491,10 @@ func runServer() error {
 	if err != nil {
 		return err
 	}
+	workerConfig, err := webhooks.LoadWorkerConfig(os.Getenv)
+	if err != nil {
+		return err
+	}
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 20*time.Second)
 	keyStore, recordStore, closer, err := openRuntimeDatabase(startupCtx, databaseURL, tlsConfig, poolConfig)
@@ -515,7 +519,10 @@ func runServer() error {
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	worker := webhooks.NewWorker(webhookStore, logger, nil)
+	worker, err := webhooks.NewWorkerWithConfig(webhookStore, logger, nil, workerConfig)
+	if err != nil {
+		return err
+	}
 	workerCtx, cancelWorker := context.WithCancel(shutdownCtx)
 	var workerGroup sync.WaitGroup
 	workerGroup.Add(1)
@@ -523,9 +530,12 @@ func runServer() error {
 		defer workerGroup.Done()
 		worker.Run(workerCtx)
 	}()
+	var stopWorkerOnce sync.Once
 	stopWorker := func() {
-		cancelWorker()
-		workerGroup.Wait()
+		stopWorkerOnce.Do(func() {
+			cancelWorker()
+			workerGroup.Wait()
+		})
 	}
 	defer stopWorker()
 
@@ -678,9 +688,12 @@ func main() {
 	if err := runServer(); err != nil {
 		logger := newJSONLogger(os.Stderr)
 		var configErr ratelimit.ConfigError
+		var workerConfigErr webhooks.WorkerConfigError
 		switch {
 		case errors.As(err, &configErr):
 			logger.Error("server_configuration_invalid", slog.String("reason", configErr.Error()))
+		case errors.As(err, &workerConfigErr):
+			logger.Error("server_configuration_invalid", slog.String("reason", workerConfigErr.Error()))
 		case postgres.IsTLSConfigError(err) || postgres.IsPoolConfigError(err):
 			logger.Error("server_configuration_invalid", slog.String("reason", err.Error()))
 		case postgres.IsSchemaCompatibilityError(err):

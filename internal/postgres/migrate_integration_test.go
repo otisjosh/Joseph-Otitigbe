@@ -119,11 +119,16 @@ func migrationLedgerVersions(t *testing.T, ctx context.Context, pool *pgxpool.Po
 func assertMigrationSQLNotApplied(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 	var exists bool
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('atlas_idempotency_keys') IS NOT NULL`).Scan(&exists); err != nil {
-		t.Fatalf("inspect migration 15 table: %v", err)
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema()
+			AND table_name = 'atlas_webhook_deliveries'
+			AND column_name = 'claim_token'
+	)`).Scan(&exists); err != nil {
+		t.Fatalf("inspect migration 16 column: %v", err)
 	}
 	if exists {
-		t.Fatal("migration 15 table exists after rejected preflight")
+		t.Fatal("migration 16 lease column exists after rejected preflight")
 	}
 }
 

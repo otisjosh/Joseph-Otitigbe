@@ -71,6 +71,9 @@ Important variables:
 | `ATLAS_RATE_LIMIT_PER_IP` | No | `600` | Per-resolved-client fixed-window limit; `0` disables it. |
 | `ATLAS_RATE_LIMIT_WINDOW` | No | `1m` | Fixed-window duration. |
 | `ATLAS_RATE_LIMIT_MAX_CLIENTS` | No | `10000` | Bounded identity-table capacity. |
+| `ATLAS_WEBHOOK_POLL_INTERVAL` | No | `1s` | Webhook worker polling interval; 100ms–1m. |
+| `ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT` | No | `10s` | Grace period for in-flight delivery requests during shutdown; 1s–5m. |
+| `ATLAS_WEBHOOK_LEASE_DURATION` | No | `5m` | Claim ownership window before recovery; 30s–1h and not shorter than the shutdown timeout. |
 
 Compose constructs three non-secret connection strings and supplies each password separately as `PGPASSWORD`:
 
@@ -320,7 +323,7 @@ docker compose down --volumes
 
 The last command is destructive. It permanently deletes the local database. Take and verify a backup first.
 
-Atlas handles `SIGTERM` by draining active HTTP requests for up to 10 seconds. Compose allows 15 seconds before forcing the container down; PostgreSQL gets 30 seconds for a clean shutdown.
+Atlas handles `SIGTERM` by draining active HTTP requests for up to 10 seconds and gives in-flight webhook deliveries up to 10 seconds to finish. Compose allows 30 seconds before forcing the container down; PostgreSQL gets 30 seconds for a clean shutdown.
 
 ## Preserve and restore PostgreSQL data
 
@@ -359,6 +362,7 @@ Do not restore over the live database while Atlas is running. For disaster recov
 - Inject `POSTGRES_PASSWORD`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD` from the host secret manager rather than storing them in a long-lived `.env` file where possible.
 - Keep `ATLAS_BIND_ADDRESS=127.0.0.1` and terminate TLS at a trusted reverse proxy, or restrict the published port with a host firewall. Configure `ATLAS_TRUSTED_PROXY_CIDRS` only with verified exact immediate proxy networks.
 - Run one Atlas replica for this MVP. Rate-limit state is in memory per process, and the webhook worker is designed for a single deployment rather than a horizontally scaled fleet.
+- On `SIGTERM` or Compose stop, Atlas stops claiming webhook deliveries, drains HTTP requests, and gives in-flight delivery requests up to `ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT` to finish. Compose allows 30 seconds before forcing the container down. A claim whose worker exits before recording an outcome remains `delivering` and becomes recoverable after `ATLAS_WEBHOOK_LEASE_DURATION`; this is at-least-once delivery, so duplicate receiver requests are possible around restarts and failures.
 - Do not publish the PostgreSQL port. Use `docker compose exec` for operator access.
 - Do not share `docker compose config` output when a populated environment is loaded; Compose renders environment values.
 - Back up the database before upgrades. Run the explicit `atlas migrate` step before starting the new application image. Atlas does not run migrations at startup and does not run down migrations automatically.

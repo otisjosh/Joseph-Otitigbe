@@ -43,6 +43,7 @@ var (
 	ErrDeliveryNotReplayable = errors.New("webhook delivery is not replayable")
 	ErrEndpointInactive      = errors.New("webhook endpoint is inactive")
 	ErrUnavailable           = errors.New("webhook storage unavailable")
+	ErrClaimLost             = errors.New("webhook delivery claim is no longer valid")
 )
 
 var supportedEventTypes = map[string]struct{}{
@@ -90,9 +91,10 @@ type Delivery struct {
 
 type DeliveryJob struct {
 	Delivery
-	URL     string
-	Secret  string
-	Payload []byte
+	URL        string
+	Secret     string
+	Payload    []byte
+	ClaimToken string
 }
 
 type Event struct {
@@ -119,9 +121,9 @@ type Store interface {
 	DeleteEndpoint(ctx context.Context, id int64, actorID *int64) (Endpoint, error)
 	ListDeliveries(ctx context.Context, endpointID int64, limit int) ([]Delivery, error)
 	ReplayDelivery(ctx context.Context, endpointID, deliveryID int64) (Delivery, error)
-	ClaimDeliveries(ctx context.Context, limit int) ([]DeliveryJob, error)
-	CompleteDelivery(ctx context.Context, id int64) error
-	FailDelivery(ctx context.Context, id int64, nextAttempt time.Time, lastError string, final bool) error
+	ClaimDeliveries(ctx context.Context, limit int, lease time.Duration) ([]DeliveryJob, error)
+	CompleteDelivery(ctx context.Context, id int64, claimToken string) error
+	FailDelivery(ctx context.Context, id int64, claimToken string, nextAttempt time.Time, lastError string, final bool) error
 }
 
 type URLValidator func(context.Context, *url.URL) error

@@ -9,14 +9,15 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultPollInterval = time.Second
-	defaultBatchSize    = 10
-	maxResponseBody     = 64 << 10
-	maxLastErrorLength  = 1000
+	defaultBatchSize   = 10
+	maxResponseBody    = 64 << 10
+	maxLastErrorLength = 1000
 )
 
 type HTTPDoer interface {
@@ -24,15 +25,31 @@ type HTTPDoer interface {
 }
 
 type Worker struct {
-	store        Store
-	client       HTTPDoer
-	logger       *slog.Logger
-	pollInterval time.Duration
-	batchSize    int
-	now          func() time.Time
+	store           Store
+	client          HTTPDoer
+	logger          *slog.Logger
+	pollInterval    time.Duration
+	shutdownTimeout time.Duration
+	leaseDuration   time.Duration
+	batchSize       int
+	now             func() time.Time
+	runOnce         sync.Once
+	inFlight        atomic.Int64
+	outstanding     atomic.Int64
 }
 
 func NewWorker(store Store, logger *slog.Logger, client HTTPDoer) *Worker {
+	return newWorker(store, logger, client, DefaultWorkerConfig())
+}
+
+func NewWorkerWithConfig(store Store, logger *slog.Logger, client HTTPDoer, config WorkerConfig) (*Worker, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	return newWorker(store, logger, client, config), nil
+}
+
+func newWorker(store Store, logger *slog.Logger, client HTTPDoer, config WorkerConfig) *Worker {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -40,34 +57,99 @@ func NewWorker(store Store, logger *slog.Logger, client HTTPDoer) *Worker {
 		client = NewSafeClient(10 * time.Second)
 	}
 	return &Worker{
-		store:        store,
-		client:       client,
-		logger:       logger,
-		pollInterval: defaultPollInterval,
-		batchSize:    defaultBatchSize,
-		now:          time.Now,
+		store:           store,
+		client:          client,
+		logger:          logger,
+		pollInterval:    config.PollInterval,
+		shutdownTimeout: config.ShutdownTimeout,
+		leaseDuration:   config.LeaseDuration,
+		batchSize:       defaultBatchSize,
+		now:             time.Now,
 	}
 }
 
+// Run starts the claim loop and blocks until ctx is canceled. Once shutdown
+// begins, no new claims are made. In-flight deliveries get shutdownTimeout to
+// finish before their request contexts are canceled.
 func (w *Worker) Run(ctx context.Context) {
-	timer := time.NewTimer(0)
+	if w == nil || ctx == nil {
+		return
+	}
+	w.runOnce.Do(func() {
+		w.run(ctx)
+	})
+}
+
+func (w *Worker) run(ctx context.Context) {
+	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelWork()
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		w.loop(ctx, workCtx)
+	}()
+
+	<-ctx.Done()
+	w.logger.Info("webhook_worker_shutdown_initiated",
+		slog.Duration("shutdown_timeout", w.shutdownTimeout),
+	)
+	inFlightAtShutdown := w.inFlight.Load()
+
+	timer := time.NewTimer(w.shutdownTimeout)
 	defer timer.Stop()
+	select {
+	case <-loopDone:
+		w.logger.Info("webhook_worker_inflight_completed", slog.Int64("count", inFlightAtShutdown))
+		if left := w.inFlight.Load() + w.outstanding.Load(); left > 0 {
+			w.logger.Warn("webhook_worker_unfinished_claims_left_for_recovery", slog.Int64("count", left))
+		}
+	case <-timer.C:
+		unfinished := w.inFlight.Load() + w.outstanding.Load()
+		w.logger.Warn("webhook_worker_shutdown_timeout",
+			slog.Duration("shutdown_timeout", w.shutdownTimeout),
+			slog.Int64("unfinished", unfinished),
+		)
+		cancelWork()
+		w.closeIdleConnections()
+		<-loopDone
+		w.logger.Warn("webhook_worker_unfinished_claims_left_for_recovery", slog.Int64("count", unfinished))
+	}
+	w.closeIdleConnections()
+	w.logger.Info("webhook_worker_shutdown_completed")
+}
+
+func (w *Worker) loop(stopCtx, workCtx context.Context) {
+	timer := time.NewTimer(0)
+	defer func() {
+		timer.Stop()
+		w.logger.Info("webhook_worker_claims_stopped")
+	}()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-stopCtx.Done():
 			return
 		case <-timer.C:
-			w.drain(ctx)
+			w.drainWithContext(stopCtx, workCtx)
 			timer.Reset(w.pollInterval)
 		}
 	}
 }
 
+// drain is retained for focused delivery tests. Run uses drainWithContext so
+// in-flight requests can outlive cancellation of the claim loop.
 func (w *Worker) drain(ctx context.Context) {
+	w.drainWithContext(ctx, ctx)
+}
+
+func (w *Worker) drainWithContext(stopCtx, workCtx context.Context) {
 	for {
-		jobs, err := w.store.ClaimDeliveries(ctx, w.batchSize)
+		if stopCtx.Err() != nil {
+			return
+		}
+		jobs, err := w.store.ClaimDeliveries(stopCtx, w.batchSize, w.leaseDuration)
 		if err != nil {
-			if ctx.Err() != nil {
+			if stopCtx.Err() != nil {
 				return
 			}
 			w.logger.Error("webhook_claim_failed")
@@ -76,16 +158,23 @@ func (w *Worker) drain(ctx context.Context) {
 		if len(jobs) == 0 {
 			return
 		}
+		w.outstanding.Add(int64(len(jobs)))
 		for _, job := range jobs {
-			if ctx.Err() != nil {
+			if stopCtx.Err() != nil {
 				return
 			}
-			w.deliver(ctx, job)
+			w.outstanding.Add(-1)
+			w.inFlight.Add(1)
+			w.deliver(workCtx, job)
+			w.inFlight.Add(-1)
 		}
 	}
 }
 
 func (w *Worker) deliver(ctx context.Context, job DeliveryJob) {
+	if ctx.Err() != nil {
+		return
+	}
 	timestamp := w.now().UTC()
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, job.URL, bytes.NewReader(job.Payload))
 	if err != nil {
@@ -113,7 +202,11 @@ func (w *Worker) deliver(ctx context.Context, job DeliveryJob) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBody))
 
 	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
-		if err := w.store.CompleteDelivery(ctx, job.ID); err != nil {
+		if err := w.store.CompleteDelivery(ctx, job.ID, job.ClaimToken); err != nil {
+			if errors.Is(err, ErrClaimLost) {
+				w.logger.Warn("webhook_delivery_claim_lost", "delivery_id", job.ID, "endpoint_id", job.EndpointID)
+				return
+			}
 			w.logger.Error("webhook_complete_failed", "delivery_id", job.ID, "endpoint_id", job.EndpointID)
 		}
 		return
@@ -139,7 +232,21 @@ func (w *Worker) fail(ctx context.Context, job DeliveryJob, message string, perm
 	if len(message) > maxLastErrorLength {
 		message = message[:maxLastErrorLength]
 	}
-	if err := w.store.FailDelivery(ctx, job.ID, nextAttempt, message, final); err != nil {
+	if err := w.store.FailDelivery(ctx, job.ID, job.ClaimToken, nextAttempt, message, final); err != nil {
+		if errors.Is(err, ErrClaimLost) {
+			w.logger.Warn("webhook_delivery_claim_lost", "delivery_id", job.ID, "endpoint_id", job.EndpointID)
+			return
+		}
 		w.logger.Error("webhook_fail_record_failed", "delivery_id", job.ID, "endpoint_id", job.EndpointID)
+	}
+}
+
+type idleConnectionCloser interface {
+	CloseIdleConnections()
+}
+
+func (w *Worker) closeIdleConnections() {
+	if closer, ok := w.client.(idleConnectionCloser); ok {
+		closer.CloseIdleConnections()
 	}
 }

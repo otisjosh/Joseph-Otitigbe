@@ -75,14 +75,14 @@ func TestWebhookEndpointUpdatePersistsFieldsAndAudits(t *testing.T) {
 		t.Fatalf("update audit event_types = %q, want updated event types", details["event_types"])
 	}
 
-	jobs, err := store.ClaimDeliveries(ctx, 10)
+	jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("ClaimDeliveries() = %+v, error = %v, want one job", jobs, err)
 	}
 	if jobs[0].URL != newURL {
 		t.Fatalf("claimed delivery URL = %q, want updated URL %q", jobs[0].URL, newURL)
 	}
-	if err := store.FailDelivery(ctx, jobs[0].ID, time.Now().UTC(), "delivery failed", true); err != nil {
+	if err := store.FailDelivery(ctx, jobs[0].ID, jobs[0].ClaimToken, time.Now().UTC(), "delivery failed", true); err != nil {
 		t.Fatalf("FailDelivery() error = %v", err)
 	}
 

@@ -177,7 +177,8 @@ func (s *WebhookStore) RotateEndpointSecret(ctx context.Context, id int64, secre
 		return webhooks.Endpoint{}, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE atlas_webhook_deliveries
-		SET status = 'failed', last_error = 'secret rotated', updated_at = now()
+		SET status = 'failed', last_error = 'secret rotated', updated_at = now(),
+			claim_token = NULL, claimed_until = NULL
 		WHERE endpoint_id = $1 AND status IN ('pending', 'delivering')`, id); err != nil {
 		return webhooks.Endpoint{}, fmt.Errorf("%w: fail pending deliveries: %v", webhooks.ErrUnavailable, err)
 	}
@@ -232,7 +233,8 @@ func (s *WebhookStore) DeleteEndpoint(ctx context.Context, id int64, actorID *in
 
 func failPendingDeliveries(ctx context.Context, tx pgx.Tx, endpointID int64) error {
 	_, err := tx.Exec(ctx, `UPDATE atlas_webhook_deliveries
-		SET status = 'failed', last_error = 'endpoint disabled', updated_at = now()
+		SET status = 'failed', last_error = 'endpoint disabled', updated_at = now(),
+			claim_token = NULL, claimed_until = NULL
 		WHERE endpoint_id = $1 AND status IN ('pending', 'delivering')`, endpointID)
 	return err
 }
@@ -307,7 +309,8 @@ func (s *WebhookStore) ReplayDelivery(ctx context.Context, endpointID, deliveryI
 
 	row := tx.QueryRow(ctx, `UPDATE atlas_webhook_deliveries
 		SET status = 'pending', attempts = 0, next_attempt_at = now(),
-			last_error = NULL, delivered_at = NULL, updated_at = now()
+			last_error = NULL, delivered_at = NULL, updated_at = now(),
+			claim_token = NULL, claimed_until = NULL
 		WHERE id = $2 AND endpoint_id = $1
 		RETURNING id, endpoint_id, event_id, event_type, status, attempts,
 			next_attempt_at, last_error, created_at, updated_at, delivered_at`, endpointID, deliveryID)
@@ -335,29 +338,34 @@ func (s *WebhookStore) ReplayDelivery(ctx context.Context, endpointID, deliveryI
 	return delivery, nil
 }
 
-func (s *WebhookStore) ClaimDeliveries(ctx context.Context, limit int) ([]webhooks.DeliveryJob, error) {
+func (s *WebhookStore) ClaimDeliveries(ctx context.Context, limit int, lease time.Duration) ([]webhooks.DeliveryJob, error) {
 	if limit <= 0 {
 		limit = 10
+	}
+	if lease <= 0 {
+		lease = 5 * time.Minute
 	}
 	const query = `WITH due AS (
 		SELECT d.id FROM atlas_webhook_deliveries d
 		JOIN atlas_webhook_endpoints e ON e.id = d.endpoint_id
 		WHERE e.active AND (
 			(d.status = 'pending' AND d.next_attempt_at <= now()) OR
-			(d.status = 'delivering' AND d.updated_at < now() - interval '5 minutes')
+			(d.status = 'delivering' AND (d.claimed_until IS NULL OR d.claimed_until <= now()))
 		)
-		ORDER BY d.next_attempt_at
+		ORDER BY d.next_attempt_at, d.id
 		FOR UPDATE OF d SKIP LOCKED
 		LIMIT $1
 	)
 	UPDATE atlas_webhook_deliveries d
-	SET status = 'delivering', attempts = d.attempts + 1, updated_at = now()
+	SET status = 'delivering', attempts = d.attempts + 1, updated_at = now(),
+		claim_token = gen_random_uuid(),
+		claimed_until = now() + ($2::bigint * interval '1 microsecond')
 	FROM due, atlas_webhook_endpoints e
 	WHERE d.id = due.id AND e.id = d.endpoint_id
 	RETURNING d.id, d.endpoint_id, d.event_id, d.event_type, d.status, d.attempts,
 		d.next_attempt_at, d.last_error, d.created_at, d.updated_at, d.delivered_at,
-		d.payload, e.url, e.secret`
-	rows, err := s.pool.Query(ctx, query, limit)
+		d.payload, e.url, e.secret, d.claim_token`
+	rows, err := s.pool.Query(ctx, query, limit, lease.Microseconds())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
 	}
@@ -377,26 +385,34 @@ func (s *WebhookStore) ClaimDeliveries(ctx context.Context, limit int) ([]webhoo
 	return jobs, nil
 }
 
-func (s *WebhookStore) CompleteDelivery(ctx context.Context, id int64) error {
-	_, err := s.pool.Exec(ctx, `UPDATE atlas_webhook_deliveries
-		SET status = 'succeeded', delivered_at = now(), last_error = NULL, updated_at = now()
-		WHERE id = $1 AND status = 'delivering'`, id)
+func (s *WebhookStore) CompleteDelivery(ctx context.Context, id int64, claimToken string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE atlas_webhook_deliveries
+		SET status = 'succeeded', delivered_at = now(), last_error = NULL, updated_at = now(),
+			claim_token = NULL, claimed_until = NULL
+		WHERE id = $1 AND status = 'delivering' AND claim_token = $2`, id, claimToken)
 	if err != nil {
 		return fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return webhooks.ErrClaimLost
 	}
 	return nil
 }
 
-func (s *WebhookStore) FailDelivery(ctx context.Context, id int64, nextAttempt time.Time, lastError string, final bool) error {
+func (s *WebhookStore) FailDelivery(ctx context.Context, id int64, claimToken string, nextAttempt time.Time, lastError string, final bool) error {
 	status := "pending"
 	if final {
 		status = "failed"
 	}
-	_, err := s.pool.Exec(ctx, `UPDATE atlas_webhook_deliveries
-		SET status = $2, next_attempt_at = $3, last_error = $4, updated_at = now()
-		WHERE id = $1 AND status = 'delivering'`, id, status, nextAttempt.UTC(), lastError)
+	tag, err := s.pool.Exec(ctx, `UPDATE atlas_webhook_deliveries
+		SET status = $3, next_attempt_at = $4, last_error = $5, updated_at = now(),
+			claim_token = NULL, claimed_until = NULL
+		WHERE id = $1 AND status = 'delivering' AND claim_token = $2`, id, claimToken, status, nextAttempt.UTC(), lastError)
 	if err != nil {
 		return fmt.Errorf("%w: %v", webhooks.ErrUnavailable, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return webhooks.ErrClaimLost
 	}
 	return nil
 }
@@ -451,9 +467,10 @@ func scanDeliveryJob(row rowScanner) (webhooks.DeliveryJob, error) {
 	var job webhooks.DeliveryJob
 	var lastError pgtype.Text
 	var deliveredAt pgtype.Timestamptz
+	var claimToken pgtype.UUID
 	err := row.Scan(&job.ID, &job.EndpointID, &job.EventID, &job.EventType, &job.Status,
 		&job.Attempts, &job.NextAttemptAt, &lastError, &job.CreatedAt, &job.UpdatedAt,
-		&deliveredAt, &job.Payload, &job.URL, &job.Secret)
+		&deliveredAt, &job.Payload, &job.URL, &job.Secret, &claimToken)
 	if err != nil {
 		return webhooks.DeliveryJob{}, err
 	}
@@ -463,6 +480,9 @@ func scanDeliveryJob(row rowScanner) (webhooks.DeliveryJob, error) {
 	if deliveredAt.Valid {
 		value := deliveredAt.Time
 		job.DeliveredAt = &value
+	}
+	if claimToken.Valid {
+		job.ClaimToken = claimToken.String()
 	}
 	return job, nil
 }
