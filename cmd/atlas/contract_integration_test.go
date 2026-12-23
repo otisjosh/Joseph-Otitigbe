@@ -90,7 +90,7 @@ func TestAPIRouteContract(t *testing.T) {
 		t.Fatalf("create contract reader: %v", err)
 	}
 	webhookStore := postgres.NewWebhookStore(pool)
-	handler := routes(keyStore, recordStore, webhookStore, pool, newJSONLogger(io.Discard), nil, nil)
+	handler := routes(keyStore, recordStore, webhookStore, pool, newJSONLogger(io.Discard), nil, nil, nil)
 	seenRequestIDs := make(map[string]bool)
 	request := func(method, path, token, body string, headers ...string) *httptest.ResponseRecorder {
 		t.Helper()

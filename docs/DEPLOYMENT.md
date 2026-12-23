@@ -65,10 +65,10 @@ Important variables:
 | `ATLAS_ADMIN_DIR` | No | `web/dist` | Directory containing the built admin dashboard assets. The image and a source checkout use the default. |
 | `ATLAS_REQUIRE_HTTPS` | No | `false` | When `true`, redirect safe requests to HTTPS and reject insecure state-changing requests. |
 | `ATLAS_PUBLIC_URL` | When HTTPS is required | none | Public HTTPS origin used for redirects; it must not contain credentials, a path, a query, or a fragment. |
-| `ATLAS_TRUSTED_PROXY_CIDRS` | No | none | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-Proto` header is trusted. When empty, Atlas ignores forwarded protocol headers from every peer. |
+| `ATLAS_TRUSTED_PROXY_CIDRS` | No | none | Comma-separated CIDRs of immediate reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` headers are trusted. When empty, Atlas ignores all forwarding headers and uses the direct peer. `0.0.0.0/0`, `::/0`, and their normalized mapped equivalents are rejected. |
 | `ATLAS_MAX_CONCURRENT_REQUESTS` | No | `256` | Bounded in-flight request limit. |
 | `ATLAS_RATE_LIMIT_PER_KEY` | No | `120` | Per-key fixed-window limit; `0` disables it. |
-| `ATLAS_RATE_LIMIT_PER_IP` | No | `600` | Per-source-address fixed-window limit; `0` disables it. |
+| `ATLAS_RATE_LIMIT_PER_IP` | No | `600` | Per-resolved-client fixed-window limit; `0` disables it. |
 | `ATLAS_RATE_LIMIT_WINDOW` | No | `1m` | Fixed-window duration. |
 | `ATLAS_RATE_LIMIT_MAX_CLIENTS` | No | `10000` | Bounded identity-table capacity. |
 
@@ -177,20 +177,40 @@ Sign in with an administrator API key. Credentials stay in memory by default; th
 
 The dashboard is a static SPA with a restrictive Content Security Policy. Atlas still authenticates every API request; the SPA does not create a server-side session or cookie. When deploying behind HTTPS, set `ATLAS_REQUIRE_HTTPS=true` and `ATLAS_PUBLIC_URL` to the public origin. Safe GET and HEAD requests are redirected; insecure state-changing requests are rejected.
 
-Atlas trusts `X-Forwarded-Proto: https` only when the immediate peer is inside one of the CIDRs configured in `ATLAS_TRUSTED_PROXY_CIDRS`. Leave that variable empty when Atlas receives TLS directly or when forwarded headers are not used; forwarded protocol headers from every other peer are ignored. This is fail-closed: if the proxy is not configured, Atlas treats the request as plain HTTP and redirects or rejects it instead of accepting a spoofed header.
+Atlas uses one trusted-proxy policy for client identity, HTTPS enforcement, HSTS, and rate limiting. When `ATLAS_TRUSTED_PROXY_CIDRS` is empty, Atlas uses only the immediate socket peer and ignores `X-Forwarded-For`, `X-Forwarded-Proto`, `Forwarded`, and `X-Real-IP`. This is direct-peer-only behavior and is the safe default.
 
-The reverse proxy must be the only network path to Atlas, and the Atlas port must not be reachable directly by clients. The proxy must overwrite or strip every client-supplied forwarding header before adding its own values. In particular, overwrite `X-Forwarded-Proto` with the actual client scheme and remove client-supplied `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, and `X-Real-IP` values. For example, an nginx location can use:
+When the immediate peer is inside a configured trusted CIDR, Atlas processes `X-Forwarded-For` from right to left. It skips trusted proxy hops and uses the first valid untrusted address as the client. A malformed entry encountered before that address causes a safe fallback to the immediate peer. A malformed entry to the left of an already-resolved client is ignored. If no usable client address is found, Atlas uses the immediate peer. `Forwarded` and `X-Real-IP` are never used for identity.
+
+`X-Forwarded-Proto` is trusted only from a configured immediate peer and only when it contains exactly one header field with exactly one `http` or `https` value. Surrounding whitespace is trimmed and the value is compared case-insensitively. Comma-separated values, multiple header fields, internal whitespace, invalid tokens, and missing values are all treated as insecure. Ambiguous values never satisfy HTTPS enforcement and never produce HSTS.
+
+The reverse proxy must be the only network path to Atlas, and the Atlas port must not be reachable directly by clients. The proxy must overwrite
+`X-Forwarded-For` and `X-Forwarded-Proto` and strip `Forwarded` and `X-Real-IP`. For example, an nginx location can use:
 
 ```nginx
 proxy_set_header X-Forwarded-Proto $scheme;
-proxy_set_header Forwarded "";
 proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header Forwarded "";
+proxy_set_header X-Real-IP "";
 proxy_set_header X-Forwarded-Host $host;
 proxy_set_header X-Forwarded-Port $server_port;
-proxy_set_header X-Real-IP $remote_addr;
 ```
 
-Atlas currently reads only `X-Forwarded-Proto`; the other headers are overwritten to prevent a client-supplied value from confusing the proxy or a future upstream. Do not use `$proxy_add_x_forwarded_for` when the client can supply `X-Forwarded-For`.
+Do not use `$proxy_add_x_forwarded_for` when the client can supply `X-Forwarded-For`. Do not configure `0.0.0.0/0`, `::/0`, or their normalized mapped equivalents; Atlas rejects those as universal trust. Broad private ranges such as `10.0.0.0/8` are also unsafe when unrelated workloads, operators, or tenants share that network: any host in the range could supply forwarding headers. Configure only the exact immediate proxy networks.
+
+Malformed direct addresses and requests with no usable client identity share one documented `unknown` rate-limit bucket. This is bounded and fail-closed, but it can cause unrelated invalid requests to share a budget. Invalid client identities are not logged or persisted.
+
+### Verify DigitalOcean App Platform before production
+
+Do not assume DigitalOcean proxy IP ranges or header behavior. Before configuring `ATLAS_TRUSTED_PROXY_CIDRS`, verify in controlled staging:
+
+- What exact source CIDRs App Platform uses to reach the Atlas container, including IPv4 and IPv6.
+- Whether those addresses are stable and can be narrowed to the immediate ingress proxies.
+- Whether App Platform overwrites client-supplied `X-Forwarded-For` and `X-Forwarded-Proto` values or passes them through.
+- Whether there are multiple proxy hops and whether all of them are in the configured trust range.
+- Whether the Atlas service can be reached through any path that bypasses the trusted ingress.
+- Whether `X-Forwarded-Proto` is exactly `https` for public HTTPS requests.
+
+Use a controlled staging canary or temporary diagnostic to observe `RemoteAddr` and forwarding headers. Do not add production logs containing client identities. If the exact proxy ranges are unavailable, leave `ATLAS_TRUSTED_PROXY_CIDRS` empty: client-IP rate limiting falls back to the ingress address, and HTTPS enforcement behind a TLS-terminating platform proxy may not work until the proxy contract is verified. Never substitute broad platform or VPC ranges as a shortcut. This repository has not validated DigitalOcean proxy behavior against a real staging deployment.
 
 To serve a build from outside the image, mount the assets read-only and set `ATLAS_ADMIN_DIR` to that path. The container root filesystem remains read-only; no runtime writes are required.
 
@@ -337,7 +357,7 @@ Do not restore over the live database while Atlas is running. For disaster recov
 
 - Use a reviewed image digest for `ATLAS_IMAGE`; the local Compose build tag is not an immutable deployment artifact.
 - Inject `POSTGRES_PASSWORD`, `ATLAS_MIGRATION_PASSWORD`, and `ATLAS_RUNTIME_PASSWORD` from the host secret manager rather than storing them in a long-lived `.env` file where possible.
-- Keep `ATLAS_BIND_ADDRESS=127.0.0.1` and terminate TLS at a trusted reverse proxy, or restrict the published port with a host firewall.
+- Keep `ATLAS_BIND_ADDRESS=127.0.0.1` and terminate TLS at a trusted reverse proxy, or restrict the published port with a host firewall. Configure `ATLAS_TRUSTED_PROXY_CIDRS` only with verified exact immediate proxy networks.
 - Run one Atlas replica for this MVP. Rate-limit state is in memory per process, and the webhook worker is designed for a single deployment rather than a horizontally scaled fleet.
 - Do not publish the PostgreSQL port. Use `docker compose exec` for operator access.
 - Do not share `docker compose config` output when a populated environment is loaded; Compose renders environment values.

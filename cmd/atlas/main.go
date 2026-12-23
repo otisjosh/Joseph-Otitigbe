@@ -428,7 +428,7 @@ func provisionDatabase(args []string) error {
 	return nil
 }
 
-func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookStore *postgres.WebhookStore, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor) http.Handler {
+func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookStore *postgres.WebhookStore, pinger observability.Pinger, logger *slog.Logger, limiter *ratelimit.Limiter, auditor auth.AuthenticationAuditor, clientIP auth.ClientIPResolver) http.Handler {
 	mux := http.NewServeMux()
 	recordHandler := records.NewHandler(recordStore)
 	keyHandler := auth.NewKeyHandler(auth.NewKeyManager(keyStore))
@@ -448,13 +448,13 @@ func routes(keyStore *postgres.KeyStore, recordStore *postgres.Store, webhookSto
 	var handler http.Handler
 	switch {
 	case limiter != nil && auditor != nil:
-		handler = auth.MiddlewareWithLimiterAndAuditor(keyStore, mux, limiter, auditor)
+		handler = auth.MiddlewareWithLimiterAndAuditorAndClientIP(keyStore, mux, limiter, auditor, clientIP)
 	case limiter != nil:
-		handler = auth.MiddlewareWithLimiter(keyStore, mux, limiter)
+		handler = auth.MiddlewareWithLimiterAndAuditorAndClientIP(keyStore, mux, limiter, nil, clientIP)
 	case auditor != nil:
-		handler = auth.MiddlewareWithAuditor(keyStore, mux, auditor)
+		handler = auth.MiddlewareWithLimiterAndAuditorAndClientIP(keyStore, mux, nil, auditor, clientIP)
 	default:
-		handler = auth.Middleware(keyStore, mux)
+		handler = auth.MiddlewareWithLimiterAndAuditorAndClientIP(keyStore, mux, nil, nil, clientIP)
 	}
 	if limiter != nil {
 		handler = limiter.Middleware(handler)
@@ -508,7 +508,8 @@ func runServer() error {
 	logger := newJSONLogger(os.Stderr)
 	auditor := auth.NewBoundedAuthenticationAuditor(keyStore.AuditStore(), auth.DefaultAuthenticationAuditInterval, auth.DefaultAuthenticationAuditMaxIdentities)
 	webhookStore := postgres.NewWebhookStore(closer)
-	handler := security.Headers(httpsConfig, security.RequireHTTPS(httpsConfig, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor)))
+	clientIP := httpsConfig.ClientIPResolver()
+	handler := security.Headers(httpsConfig, security.RequireHTTPS(httpsConfig, routes(keyStore, recordStore, webhookStore, closer, logger, limiter, auditor, clientIP)))
 	server := newServer(addr, handler)
 	server.ErrorLog = log.New(safeHTTPErrorWriter{logger: logger}, "", 0)
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

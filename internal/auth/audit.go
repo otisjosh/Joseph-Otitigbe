@@ -2,10 +2,11 @@ package auth
 
 import (
 	"context"
-	"net"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 const (
@@ -114,16 +115,9 @@ func normalizedIdentity(identity string) string {
 	return identity
 }
 
-func authenticationIdentity(remoteAddr string, actorKeyID *int64) string {
+func authenticationIdentity(clientIP security.ClientIP, actorKeyID *int64) string {
 	if actorKeyID != nil {
 		return "key:" + strconv.FormatInt(*actorKeyID, 10)
 	}
-	host := remoteAddr
-	if parsed, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		host = parsed
-	}
-	if host == "" {
-		host = "unknown"
-	}
-	return "source:" + host
+	return "source:" + clientIP.String()
 }

@@ -4,12 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 type ConfigError struct {
@@ -112,9 +113,9 @@ func New(config Config) (*Limiter, error) {
 		return nil, ConfigError{message: "ATLAS_RATE_LIMIT_MAX_CLIENTS must be between 1 and 100000"}
 	}
 	return &Limiter{
-		config:   config,
-		keys:     make(map[int64]bucket),
-		ips:      make(map[string]bucket),
+		config:       config,
+		keys:         make(map[int64]bucket),
+		ips:          make(map[string]bucket),
 		now:          time.Now,
 		inFlight:     make(chan struct{}, config.MaxConcurrentRequests),
 		healthChecks: make(chan struct{}, maxConcurrentHealthRequests),
@@ -142,17 +143,24 @@ func (l *Limiter) AllowAPIKey(id int64, w http.ResponseWriter) bool {
 	return d.allowed
 }
 
-func (l *Limiter) AllowRemoteAddr(remoteAddr string, w http.ResponseWriter) bool {
+// AllowClientIP applies the source-address budget to a canonical client
+// identity. It never parses forwarding headers or raw network addresses.
+func (l *Limiter) AllowClientIP(clientIP security.ClientIP, w http.ResponseWriter) bool {
 	if l.config.RequestsPerIP == 0 {
 		return true
 	}
-	ip := sourceIP(remoteAddr)
-	d := l.allowIP(ip)
+	d := l.allowIP(clientIP.String())
 	writeHeaders(w, d)
 	if !d.allowed {
 		writeLimited(w, d)
 	}
 	return d.allowed
+}
+
+// AllowRemoteAddr is a direct-address-only compatibility wrapper. Production
+// callers use AllowClientIP with the shared trusted-proxy resolver.
+func (l *Limiter) AllowRemoteAddr(remoteAddr string, w http.ResponseWriter) bool {
+	return l.AllowClientIP(security.DirectClientIP(remoteAddr), w)
 }
 
 func (l *Limiter) allowKey(id int64) decision {
@@ -231,23 +239,6 @@ func (l *Limiter) EntryCounts() (keys, ips int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.keys), len(l.ips)
-}
-
-func sourceIP(remoteAddr string) string {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			return ip.String()
-		}
-		if host != "" && len(host) <= 128 {
-			return strings.ToLower(host)
-		}
-		return "unknown"
-	}
-	if ip := net.ParseIP(remoteAddr); ip != nil {
-		return ip.String()
-	}
-	return "unknown"
 }
 
 func writeHeaders(w http.ResponseWriter, d decision) {

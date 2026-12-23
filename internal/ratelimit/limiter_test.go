@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/otisjosh/Joseph-Otitigbe/internal/security"
 )
 
 func testLimiter(t *testing.T, config Config) *Limiter {
@@ -96,6 +98,33 @@ func TestIPLimiterUsesRemoteAddressAndRejectsForwardedHeaderInfluence(t *testing
 	handler.ServeHTTP(thirdRecorder, third)
 	if thirdRecorder.Code != http.StatusNoContent {
 		t.Fatalf("request from different RemoteAddr = %d, want 204", thirdRecorder.Code)
+	}
+}
+
+func TestAllowClientIPUsesCanonicalIdentityAndOneUnknownBucket(t *testing.T) {
+	config := DefaultConfig()
+	config.RequestsPerIP = 1
+	config.RequestsPerAPIKey = 0
+	config.Window = time.Minute
+	limiter := testLimiter(t, config)
+
+	if !limiter.AllowClientIP(security.DirectClientIP("::ffff:192.0.2.1"), httptest.NewRecorder()) {
+		t.Fatal("first canonical IPv4 identity should be allowed")
+	}
+	if limiter.AllowClientIP(security.DirectClientIP("192.0.2.1"), httptest.NewRecorder()) {
+		t.Fatal("equivalent IPv4 identity should share a bucket")
+	}
+	if !limiter.AllowClientIP(security.DirectClientIP("2001:0db8::1"), httptest.NewRecorder()) {
+		t.Fatal("IPv6 identity should have a separate bucket")
+	}
+	if limiter.AllowClientIP(security.DirectClientIP("[2001:db8::1]:443"), httptest.NewRecorder()) {
+		t.Fatal("equivalent IPv6 identity should share a bucket")
+	}
+	if !limiter.AllowClientIP(security.DirectClientIP("not-an-address"), httptest.NewRecorder()) {
+		t.Fatal("first unknown identity should be allowed")
+	}
+	if limiter.AllowClientIP(security.DirectClientIP(""), httptest.NewRecorder()) {
+		t.Fatal("unknown identities should share one fallback bucket")
 	}
 }
 
