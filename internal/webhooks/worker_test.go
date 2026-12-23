@@ -49,7 +49,7 @@ func (s *fakeWorkerStore) ListDeliveries(context.Context, int64, int) ([]Deliver
 func (s *fakeWorkerStore) ReplayDelivery(context.Context, int64, int64) (Delivery, error) {
 	return Delivery{}, nil
 }
-func (s *fakeWorkerStore) ClaimDeliveries(context.Context, int) ([]DeliveryJob, error) {
+func (s *fakeWorkerStore) ClaimDeliveries(context.Context, int, time.Duration) ([]DeliveryJob, error) {
 	if s.claimErr != nil {
 		return nil, s.claimErr
 	}
@@ -59,11 +59,11 @@ func (s *fakeWorkerStore) ClaimDeliveries(context.Context, int) ([]DeliveryJob, 
 	s.claimCalls++
 	return s.jobs, nil
 }
-func (s *fakeWorkerStore) CompleteDelivery(_ context.Context, id int64) error {
+func (s *fakeWorkerStore) CompleteDelivery(_ context.Context, id int64, _ string) error {
 	s.completed = append(s.completed, id)
 	return nil
 }
-func (s *fakeWorkerStore) FailDelivery(_ context.Context, id int64, next time.Time, lastError string, final bool) error {
+func (s *fakeWorkerStore) FailDelivery(_ context.Context, id int64, _ string, next time.Time, lastError string, final bool) error {
 	s.failures = append(s.failures, fakeFailure{id: id, next: next, lastError: lastError, final: final})
 	return nil
 }

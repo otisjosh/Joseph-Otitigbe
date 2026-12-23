@@ -383,12 +383,12 @@ func TestAPIRouteContract(t *testing.T) {
 	if replayMethod.Header().Get("Allow") != http.MethodPost {
 		t.Fatalf("GET replay Allow = %q, want POST", replayMethod.Header().Get("Allow"))
 	}
-	jobs, err := webhookStore.ClaimDeliveries(ctx, 10)
+	jobs, err := webhookStore.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 4 {
 		t.Fatalf("ClaimDeliveries() = %+v, error = %v, want four jobs", jobs, err)
 	}
 	for _, job := range jobs {
-		if err := webhookStore.FailDelivery(ctx, job.ID, time.Now().UTC(), "contract failure", true); err != nil {
+		if err := webhookStore.FailDelivery(ctx, job.ID, job.ClaimToken, time.Now().UTC(), "contract failure", true); err != nil {
 			t.Fatalf("FailDelivery() error = %v", err)
 		}
 	}

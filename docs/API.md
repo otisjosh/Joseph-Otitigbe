@@ -242,7 +242,9 @@ Each request includes:
 
 Verify the signature with the endpoint secret before trusting the payload. Reject stale timestamps to limit replay. Retries can repeat a delivery, so use `X-Atlas-Delivery` as an idempotency key.
 
-A delivery succeeds on any `2xx` response. `408`, `429`, and `5xx` responses are retried with exponential backoff; other `4xx` responses and redirects are permanent failures. Atlas makes at most five attempts, with delays of 10s, 20s, 40s, and 80s. A delivery left `delivering` for five minutes is reclaimed and retried. Delivery rows move through `pending`, `delivering`, `succeeded`, or `failed`.
+A delivery succeeds on any `2xx` response. `408`, `429`, and `5xx` responses are retried with exponential backoff; other `4xx` responses and redirects are permanent failures. Atlas makes at most five attempts, with delays of 10s, 20s, 40s, and 80s. Delivery rows move through `pending`, `delivering`, `succeeded`, or `failed`.
+
+A claim records an owner token and an expiry equal to `ATLAS_WEBHOOK_LEASE_DURATION` (default 5m). If a process terminates or shutdown cancels a request before the outcome is recorded, the row remains `delivering`; once the lease expires, a worker can reclaim it and retry it. Only the token that currently owns the claim can mark it `succeeded` or update its retry state, so a stale worker cannot overwrite a newer claim. During application shutdown, Atlas stops claiming new deliveries, waits up to `ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT` (default 10s) for in-flight requests, then cancels outstanding requests and leaves their claims for lease recovery. This preserves at-least-once delivery, not exactly-once delivery: a receiver may accept a request even when Atlas fails to record success, so consumers must deduplicate by `X-Atlas-Delivery` or the event ID.
 
 ## Audit logs and pagination
 

@@ -48,7 +48,7 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 		t.Fatalf("deliveries = %+v, want one pending record.created delivery", deliveries)
 	}
 
-	jobs, err := store.ClaimDeliveries(ctx, 10)
+	jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil {
 		t.Fatalf("ClaimDeliveries() error = %v", err)
 	}
@@ -71,7 +71,7 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 	if event.Type != webhooks.EventRecordCreated || event.Data.ID != record.ID {
 		t.Fatalf("payload = %+v, want record %d", event, record.ID)
 	}
-	if err := store.CompleteDelivery(ctx, job.ID); err != nil {
+	if err := store.CompleteDelivery(ctx, job.ID, job.ClaimToken); err != nil {
 		t.Fatalf("CompleteDelivery() error = %v", err)
 	}
 	deliveries, err = store.ListDeliveries(ctx, endpoint.ID, 10)
@@ -85,12 +85,12 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 	if _, err := recordStore.Create(ctx, "Grace Hopper", fmt.Sprintf("grace-%d@example.test", time.Now().UnixNano())); err != nil {
 		t.Fatalf("Create second record error = %v", err)
 	}
-	jobs, err = store.ClaimDeliveries(ctx, 10)
+	jobs, err = store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("second ClaimDeliveries() = %+v, error = %v, want one", jobs, err)
 	}
 	next := time.Now().UTC().Add(time.Minute)
-	if err := store.FailDelivery(ctx, jobs[0].ID, next, "temporary failure", false); err != nil {
+	if err := store.FailDelivery(ctx, jobs[0].ID, jobs[0].ClaimToken, next, "temporary failure", false); err != nil {
 		t.Fatalf("FailDelivery(retry) error = %v", err)
 	}
 	deliveries, err = store.ListDeliveries(ctx, endpoint.ID, 10)
@@ -104,11 +104,11 @@ func TestWebhookStoreEnqueuesClaimsCompletesAndFailsDeliveries(t *testing.T) {
 	if _, err := recordStore.Create(ctx, "Katherine Johnson", fmt.Sprintf("katherine-%d@example.test", time.Now().UnixNano())); err != nil {
 		t.Fatalf("Create third record error = %v", err)
 	}
-	jobs, err = store.ClaimDeliveries(ctx, 10)
+	jobs, err = store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("third ClaimDeliveries() = %+v, error = %v, want one", jobs, err)
 	}
-	if err := store.FailDelivery(ctx, jobs[0].ID, time.Now().UTC(), "permanent failure", true); err != nil {
+	if err := store.FailDelivery(ctx, jobs[0].ID, jobs[0].ClaimToken, time.Now().UTC(), "permanent failure", true); err != nil {
 		t.Fatalf("FailDelivery(final) error = %v", err)
 	}
 	deliveries, err = store.ListDeliveries(ctx, endpoint.ID, 10)
@@ -153,7 +153,7 @@ func TestWebhookStoreDeactivationDisablesPendingDeliveries(t *testing.T) {
 	if len(deliveries) != 1 || deliveries[0].Status != "failed" || deliveries[0].LastError == nil || *deliveries[0].LastError != "endpoint disabled" {
 		t.Fatalf("deliveries = %+v, want one failed delivery", deliveries)
 	}
-	jobs, err := store.ClaimDeliveries(ctx, 10)
+	jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 0 {
 		t.Fatalf("ClaimDeliveries() = %+v, error = %v, want none", jobs, err)
 	}
@@ -285,5 +285,149 @@ func TestWebhookWorkerDeliversRecordCreatedEndToEnd(t *testing.T) {
 	}
 	if event.Type != webhooks.EventRecordCreated || event.Data.ID != record.ID {
 		t.Fatalf("delivered event = %+v, want record %d", event, record.ID)
+	}
+}
+
+func TestWebhookWorkerShutdownGracefullyCompletesInFlightDeliveryEndToEnd(t *testing.T) {
+	pool := isolatedPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	store := NewWebhookStore(pool)
+	recordStore := NewStore(pool)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	endpoint, err := store.CreateEndpoint(ctx, webhooks.Endpoint{
+		Name:       "Graceful shutdown",
+		URL:        server.URL,
+		EventTypes: []string{webhooks.EventRecordCreated},
+		Active:     true,
+	}, "shutdown-secret")
+	if err != nil {
+		t.Fatalf("CreateEndpoint() error = %v", err)
+	}
+	if _, err := recordStore.Create(ctx, "Graceful", fmt.Sprintf("graceful-%d@example.test", time.Now().UnixNano())); err != nil {
+		t.Fatalf("Create record error = %v", err)
+	}
+	worker, err := webhooks.NewWorkerWithConfig(store, slog.New(slog.NewTextHandler(io.Discard, nil)), server.Client(), webhooks.WorkerConfig{
+		PollInterval:    100 * time.Millisecond,
+		ShutdownTimeout: 5 * time.Second,
+		LeaseDuration:   time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig() error = %v", err)
+	}
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(workerCtx)
+	}()
+	defer func() {
+		stopWorker()
+		select {
+		case <-done:
+		case <-time.After(6 * time.Second):
+			t.Error("worker did not stop")
+		}
+	}()
+
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for in-flight delivery")
+	}
+	stopWorker()
+	select {
+	case <-done:
+		t.Fatal("worker returned before the in-flight delivery finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for graceful worker shutdown")
+	}
+	deliveries, err := store.ListDeliveries(ctx, endpoint.ID, 10)
+	if err != nil || len(deliveries) != 1 || deliveries[0].Status != "succeeded" {
+		t.Fatalf("delivery after graceful shutdown = %+v, error = %v", deliveries, err)
+	}
+}
+
+func TestWebhookWorkerTimeoutLeavesRecoverableClaimEndToEnd(t *testing.T) {
+	pool := isolatedPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	store := NewWebhookStore(pool)
+	recordStore := NewStore(pool)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer server.Close()
+
+	endpoint, err := store.CreateEndpoint(ctx, webhooks.Endpoint{
+		Name:       "Timeout recovery",
+		URL:        server.URL,
+		EventTypes: []string{webhooks.EventRecordCreated},
+		Active:     true,
+	}, "timeout-secret")
+	if err != nil {
+		t.Fatalf("CreateEndpoint() error = %v", err)
+	}
+	if _, err := recordStore.Create(ctx, "Timeout", fmt.Sprintf("timeout-%d@example.test", time.Now().UnixNano())); err != nil {
+		t.Fatalf("Create record error = %v", err)
+	}
+	worker, err := webhooks.NewWorkerWithConfig(store, slog.New(slog.NewTextHandler(io.Discard, nil)), server.Client(), webhooks.WorkerConfig{
+		PollInterval:    100 * time.Millisecond,
+		ShutdownTimeout: time.Second,
+		LeaseDuration:   time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig() error = %v", err)
+	}
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(workerCtx)
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for in-flight delivery")
+	}
+	stopWorker()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for worker shutdown timeout")
+	}
+	close(release)
+
+	deliveries, err := store.ListDeliveries(ctx, endpoint.ID, 10)
+	if err != nil || len(deliveries) != 1 || deliveries[0].Status != "delivering" {
+		t.Fatalf("delivery after shutdown timeout = %+v, error = %v, want delivering", deliveries, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE atlas_webhook_deliveries SET claimed_until = now() - interval '1 second' WHERE id = $1`, deliveries[0].ID); err != nil {
+		t.Fatalf("expire claim: %v", err)
+	}
+	recovered, err := store.ClaimDeliveries(ctx, 10, time.Minute)
+	if err != nil || len(recovered) != 1 || recovered[0].ID != deliveries[0].ID || recovered[0].Attempts != 2 {
+		t.Fatalf("recovered ClaimDeliveries() = %+v, error = %v, want attempt 2", recovered, err)
+	}
+	if err := store.CompleteDelivery(ctx, recovered[0].ID, recovered[0].ClaimToken); err != nil {
+		t.Fatalf("CompleteDelivery(recovered) error = %v", err)
 	}
 }

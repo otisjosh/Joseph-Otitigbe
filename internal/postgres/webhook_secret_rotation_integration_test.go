@@ -68,7 +68,7 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 	if deliveries[0].Status != "failed" || deliveries[0].LastError == nil || *deliveries[0].LastError != "secret rotated" {
 		t.Fatalf("delivery after rotation = %+v, want failed with secret rotated", deliveries[0])
 	}
-	if jobs, err := store.ClaimDeliveries(ctx, 10); err != nil || len(jobs) != 0 {
+	if jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute); err != nil || len(jobs) != 0 {
 		t.Fatalf("ClaimDeliveries() after rotation = %+v, error = %v, want no jobs", jobs, err)
 	}
 
@@ -79,7 +79,7 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 	if replayed.Status != "pending" {
 		t.Fatalf("replayed delivery = %+v, want pending", replayed)
 	}
-	jobs, err := store.ClaimDeliveries(ctx, 10)
+	jobs, err := store.ClaimDeliveries(ctx, 10, time.Minute)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("ClaimDeliveries() after replay = %+v, error = %v, want one job", jobs, err)
 	}
@@ -93,8 +93,8 @@ func TestWebhookSecretRotationFailsQueuedDeliveriesAndUsesNewSecret(t *testing.T
 	if _, err := store.RotateEndpointSecret(ctx, endpoint.ID, "newer-secret", nil); err != nil {
 		t.Fatalf("second RotateEndpointSecret() error = %v", err)
 	}
-	if err := store.CompleteDelivery(ctx, jobs[0].ID); err != nil {
-		t.Fatalf("CompleteDelivery() after rotation error = %v", err)
+	if err := store.CompleteDelivery(ctx, jobs[0].ID, jobs[0].ClaimToken); !errors.Is(err, webhooks.ErrClaimLost) {
+		t.Fatalf("CompleteDelivery() after rotation error = %v, want ErrClaimLost", err)
 	}
 	deliveries, err = store.ListDeliveries(ctx, endpoint.ID, 10)
 	if err != nil || len(deliveries) != 2 {

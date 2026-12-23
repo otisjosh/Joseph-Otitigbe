@@ -148,6 +148,9 @@ services:
       ATLAS_RATE_LIMIT_PER_IP: "${ATLAS_RATE_LIMIT_PER_IP:-600}"
       ATLAS_RATE_LIMIT_WINDOW: "${ATLAS_RATE_LIMIT_WINDOW:-1m}"
       ATLAS_RATE_LIMIT_MAX_CLIENTS: "${ATLAS_RATE_LIMIT_MAX_CLIENTS:-10000}"
+      ATLAS_WEBHOOK_POLL_INTERVAL: "${ATLAS_WEBHOOK_POLL_INTERVAL:-1s}"
+      ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT: "${ATLAS_WEBHOOK_SHUTDOWN_TIMEOUT:-10s}"
+      ATLAS_WEBHOOK_LEASE_DURATION: "${ATLAS_WEBHOOK_LEASE_DURATION:-5m}"
     ports:
       - "${ATLAS_BIND_ADDRESS:-127.0.0.1}:${ATLAS_PORT:-8080}:8080"
     user: "65532:65532"
@@ -164,7 +167,7 @@ services:
       timeout: 3s
       retries: 3
       start_period: 30s
-    stop_grace_period: 15s
+    stop_grace_period: 30s
     logging:
       driver: json-file
       options:
