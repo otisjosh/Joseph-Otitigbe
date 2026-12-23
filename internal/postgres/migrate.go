@@ -23,14 +23,22 @@ const (
 
 	// LatestSchemaVersion is the newest migration embedded in this binary.
 	LatestSchemaVersion int64 = 17
+
+	// MaxCompatibleSchemaVersion is the newest schema this binary was built and
+	// tested to run against. It may be newer than LatestSchemaVersion: such a
+	// binary can serve reads/writes against the newer schema but must not run
+	// atlas migrate, because it does not embed that migration's SQL.
+	MaxCompatibleSchemaVersion int64 = 18
 )
 
-// CurrentSchemaCompatibility is the schema range this binary was built and
-// tested against. It intentionally rejects both older and newer ledgers.
-// Expand-contract releases can widen this range in a separate, tested change.
+// CurrentSchemaCompatibility is the compile-time schema range this binary was
+// built and tested against. It is deliberately not environment-configurable.
+// The maximum may name a schema that is newer than this binary's embedded
+// migrations; application startup may accept it only after the migration
+// history has been validated as contiguous.
 var CurrentSchemaCompatibility = SchemaCompatibility{
 	Minimum: LatestSchemaVersion,
-	Maximum: LatestSchemaVersion,
+	Maximum: MaxCompatibleSchemaVersion,
 }
 
 var (
@@ -288,13 +296,67 @@ func inspectSchema(ctx context.Context, queryer schemaQueryer) (SchemaState, err
 	return SchemaState{CurrentVersion: applied[len(applied)-1], AppliedVersions: applied}, nil
 }
 
-func validateMigrationHistory(state SchemaState) error {
-	if state.CurrentVersion > LatestSchemaVersion {
-		return fmt.Errorf("%w: database version %d is above migration version %d", ErrSchemaTooNew, state.CurrentVersion, LatestSchemaVersion)
+func validateSchemaCompatibility(compatibility SchemaCompatibility) error {
+	if compatibility.Minimum <= 0 || compatibility.Maximum < compatibility.Minimum {
+		return errors.New("schema compatibility range is invalid")
+	}
+	return nil
+}
+
+// validateContiguousHistory verifies that the ledger is exactly 1..N with no
+// gaps, duplicates, invalid versions, or out-of-order entries. This check is
+// shared by the application and migrator paths so both fail closed on an
+// incomplete history.
+func validateContiguousHistory(state SchemaState) error {
+	if len(state.AppliedVersions) == 0 {
+		return ErrSchemaNotInitialized
 	}
 
-	known := make(map[int64]struct{}, len(migrations))
-	for _, migration := range migrations {
+	expected := int64(1)
+	for _, version := range state.AppliedVersions {
+		if version <= 0 {
+			return fmt.Errorf("%w: version %d", ErrSchemaUnknown, version)
+		}
+		if version != expected {
+			if version < expected {
+				return fmt.Errorf("%w: duplicate or unordered migration version %d", ErrSchemaIncomplete, version)
+			}
+			return fmt.Errorf("%w: missing migration version %d", ErrSchemaIncomplete, expected)
+		}
+		expected++
+	}
+	if state.CurrentVersion != expected-1 {
+		return fmt.Errorf("%w: current version %d does not match ledger tail %d", ErrSchemaIncomplete, state.CurrentVersion, expected-1)
+	}
+	return nil
+}
+
+// validateMigrationHistory is the strict migrator validator. It is used only
+// by Migrate, where the binary must have embedded SQL for every version it is
+// willing to apply. An application compatibility range must never be used to
+// weaken this check.
+func validateMigrationHistory(state SchemaState) error {
+	return validateMigrationHistoryForMigrations(state, LatestSchemaVersion, migrations)
+}
+
+func validateMigrationHistoryForMigrations(state SchemaState, latest int64, migrationList []migration) error {
+	if state.CurrentVersion > latest {
+		return fmt.Errorf("%w: database version %d is above migration version %d", ErrSchemaTooNew, state.CurrentVersion, latest)
+	}
+	// A fresh migrator starts with an empty ledger and must be allowed to
+	// create it. Application validation still rejects an uninitialized schema.
+	if len(state.AppliedVersions) == 0 {
+		if state.CurrentVersion != 0 {
+			return fmt.Errorf("%w: current version %d has no ledger entries", ErrSchemaIncomplete, state.CurrentVersion)
+		}
+		return nil
+	}
+	if err := validateContiguousHistory(state); err != nil {
+		return err
+	}
+
+	known := make(map[int64]struct{}, len(migrationList))
+	for _, migration := range migrationList {
 		known[migration.version] = struct{}{}
 	}
 	applied := make(map[int64]struct{}, len(state.AppliedVersions))
@@ -304,7 +366,56 @@ func validateMigrationHistory(state SchemaState) error {
 		}
 		applied[version] = struct{}{}
 	}
-	for _, migration := range migrations {
+	for _, migration := range migrationList {
+		if migration.version > state.CurrentVersion {
+			continue
+		}
+		if _, ok := applied[migration.version]; !ok {
+			return fmt.Errorf("%w: missing migration version %d", ErrSchemaIncomplete, migration.version)
+		}
+	}
+	return nil
+}
+
+// validateApplicationSchemaHistory is the application-facing validator. It
+// accepts a schema newer than this binary's embedded migrations only when the
+// compile-time compatibility maximum explicitly permits it. It never executes
+// SQL and does not permit the migrator to bypass its embedded-migration check.
+func validateApplicationSchemaHistory(state SchemaState, compatibility SchemaCompatibility) error {
+	return validateApplicationSchemaHistoryForMigrations(state, compatibility, LatestSchemaVersion, migrations)
+}
+
+func validateApplicationSchemaHistoryForMigrations(state SchemaState, compatibility SchemaCompatibility, latest int64, migrationList []migration) error {
+	if err := validateSchemaCompatibility(compatibility); err != nil {
+		return err
+	}
+	if len(state.AppliedVersions) == 0 {
+		return ErrSchemaNotInitialized
+	}
+	if state.CurrentVersion < compatibility.Minimum {
+		return fmt.Errorf("%w: database version %d is below minimum %d", ErrSchemaTooOld, state.CurrentVersion, compatibility.Minimum)
+	}
+	if state.CurrentVersion > compatibility.Maximum {
+		return fmt.Errorf("%w: database version %d is above maximum %d", ErrSchemaTooNew, state.CurrentVersion, compatibility.Maximum)
+	}
+	if err := validateContiguousHistory(state); err != nil {
+		return err
+	}
+
+	known := make(map[int64]struct{}, len(migrationList))
+	for _, migration := range migrationList {
+		known[migration.version] = struct{}{}
+	}
+	applied := make(map[int64]struct{}, len(state.AppliedVersions))
+	for _, version := range state.AppliedVersions {
+		if version <= latest {
+			if _, ok := known[version]; !ok {
+				return fmt.Errorf("%w: version %d", ErrSchemaUnknown, version)
+			}
+		}
+		applied[version] = struct{}{}
+	}
+	for _, migration := range migrationList {
 		if migration.version > state.CurrentVersion {
 			continue
 		}
@@ -320,20 +431,14 @@ func VerifySchema(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 func VerifySchemaCompatibility(ctx context.Context, pool *pgxpool.Pool, compatibility SchemaCompatibility) error {
-	if compatibility.Minimum <= 0 || compatibility.Maximum < compatibility.Minimum {
-		return errors.New("schema compatibility range is invalid")
+	if err := validateSchemaCompatibility(compatibility); err != nil {
+		return err
 	}
 	state, err := InspectSchema(ctx, pool)
 	if err != nil {
 		return err
 	}
-	if state.CurrentVersion < compatibility.Minimum {
-		return fmt.Errorf("%w: database version %d is below minimum %d", ErrSchemaTooOld, state.CurrentVersion, compatibility.Minimum)
-	}
-	if state.CurrentVersion > compatibility.Maximum {
-		return fmt.Errorf("%w: database version %d is above maximum %d", ErrSchemaTooNew, state.CurrentVersion, compatibility.Maximum)
-	}
-	return validateMigrationHistory(state)
+	return validateApplicationSchemaHistory(state, compatibility)
 }
 
 func IsSchemaCompatibilityError(err error) bool {

@@ -115,7 +115,7 @@ go run ./cmd/atlas migrate
 
 `atlas migrate` applies pending forward migrations in one transaction, records them in `atlas_schema_migrations`, verifies the resulting schema, logs the from/to version and duration, and exits non-zero on failure. A PostgreSQL advisory transaction lock serializes concurrent migration processes. SQL files are in `internal/postgres/migrations`; the runner executes only the ordered `.up.sql` files and never runs down migrations or automatically drops or rewrites existing tables.
 
-The application and `provision-key` verify schema compatibility and the runtime privilege model; they do not execute migrations. This binary supports schema version **17 exactly**. Startup fails clearly if the database is older, newer, missing a migration, or contains an unknown migration version. The compatibility range is defined in `internal/postgres/migrate.go`; a future expand-contract release may widen it only with compatibility tests.
+The application and `provision-key` verify schema compatibility and the runtime privilege model; they do not execute migrations. This binary embeds migrations through version **17** and declares a compile-time compatibility range of **17–18**. It can start against schema 18 only because that range explicitly permits it; `atlas migrate` remains strict and refuses to run against schema 18 because it does not embed migration 18 SQL. Startup fails clearly if the database is older, newer than the compatibility maximum, missing a migration, or contains an unknown migration version. See [docs/SCHEMA_COMPATIBILITY.md](docs/SCHEMA_COMPATIBILITY.md) for the expand-contract and rollback policy.
 
 Migration limits are independently configurable:
 
@@ -129,7 +129,7 @@ ATLAS_MIGRATION_STATEMENT_TIMEOUT=10m
 
 For a fresh database, create the database and bootstrap role, set the four connection URLs, run `atlas provision`, run `atlas migrate`, run `atlas db-check`, then start Atlas and provision the first administrator key. For an existing database, take and verify a backup, test the new image and migration against staging or a restored copy, run `atlas provision` in `upgrade` mode, run `atlas migrate`, then start the new application version. Provisioning revokes database `TEMPORARY` and `CREATE` from `PUBLIC`, so shared-database deployments need an explicit impact assessment for other users; it revokes only schema `CREATE` from `PUBLIC` and preserves `PUBLIC` schema `USAGE`. See [docs/DATABASE_ROLES.md](docs/DATABASE_ROLES.md#existing-database-upgrade) for the ownership-transfer procedure. Keep a restorable backup available; schema downgrade is not automated. The migration 8 down SQL drops `expires_at` and discards every configured expiry. The migration 9 down SQL deletes authentication audit events and drops the new metadata columns. The migration 12 down SQL drops `updated_at`. The migration 15 down SQL drops `atlas_idempotency_keys` and its stored replay responses. Migration 16 adds webhook delivery claim tokens and lease expiry. Migration 17 adds partial indexes for webhook delivery retention and is a forward-only index change. Do not run down migrations as routine rollback; coordinate a reviewed restore or explicit policy decision before downgrading.
 
-If startup reports a newer schema, the binary is older than the database. Do not try to force it to start: deploy the matching newer application image or restore a compatible database. If startup reports an older or incomplete schema, run `atlas migrate` with the matching image and verify the migration ledger before retrying.
+If startup reports a schema above the compile-time compatibility maximum, the binary is too old for the database. Do not force it to start: deploy a tested compatible image or restore a compatible database. If startup reports an older or incomplete schema, run `atlas migrate` with the matching image and verify the migration ledger before retrying. An older migrator must not run against a newer schema; use a service-only application rollback or fix forward.
 
 ## Run Atlas locally
 
@@ -278,6 +278,7 @@ Do not add `--clean` or `--create` when performing a verification restore. After
 
 - [API guide](docs/API.md)
 - [OpenAPI 3.1 specification](docs/openapi.yaml)
+- [Schema compatibility and rollback](docs/SCHEMA_COMPATIBILITY.md)
 - `GET /healthz` is a public liveness probe and does not query PostgreSQL.
 - `GET /readyz` is a public readiness probe with a two-second PostgreSQL ping timeout.
 - Every request receives a generated `X-Request-ID` response header.
